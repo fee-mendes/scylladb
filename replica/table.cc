@@ -6104,6 +6104,16 @@ void table::set_tombstone_gc_enabled(bool tombstone_gc_enabled) noexcept {
     }
 }
 
+void table::hold_tombstone_gc() noexcept {
+    ++_tombstone_gc_holds;
+}
+
+void table::release_tombstone_gc() noexcept {
+    if (!--_tombstone_gc_holds && _tombstone_gc_enabled && !_dropped) {
+        trigger_compaction();
+    }
+}
+
 mutation_reader
 table::make_mutation_reader_excluding_staging(schema_ptr s,
         reader_permit permit,
