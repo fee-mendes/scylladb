@@ -116,6 +116,10 @@ public:
      * detect a repeated request. */
     static constexpr auto ALTERNATOR_IMPORT_FROM_S3_CLIENT_TOKENS = "alternator_import_from_s3_client_tokens";
 
+    /* The rows that loads of files (IMPORT) rejected, written by the node that read them.
+     * They hold where the row is and why, but none of its values. */
+    static constexpr auto IMPORT_REJECTS = "import_rejects";
+
     static constexpr uint64_t SNAPSHOT_SSTABLES_TTL_SECONDS = std::chrono::seconds(std::chrono::days(3)).count();
 
     /* Information required to modify/query some system_distributed tables, passed from the caller. */

@@ -140,6 +140,7 @@ namespace {
                 system_keyspace::DICTS,
                 system_keyspace::VIEW_BUILDING_TASKS,
                 system_keyspace::CLIENT_ROUTES,
+                system_keyspace::INGEST_JOBS,
                 system_keyspace::REPAIR_TASKS,
             };
             if (builder.ks_name() == system_keyspace::NAME && tables.contains(builder.cf_name())) {
@@ -1357,6 +1358,67 @@ schema_ptr system_keyspace::client_routes() {
     return schema;
 }
 
+schema_ptr system_keyspace::ingest_jobs() {
+    static thread_local auto schema = [] {
+        auto id = generate_legacy_id(NAME, INGEST_JOBS);
+        return schema_builder(this_smp_shard_count(), NAME, INGEST_JOBS, std::make_optional(id))
+                .with_column("id", uuid_type, column_kind::partition_key)
+                // A row for each tablet that is loaded, until the load ends.
+                .with_column("loaded_last_token", long_type, column_kind::clustering_key)
+                .with_column("loaded_first_token", long_type)
+                .with_column("host_id", uuid_type, column_kind::static_column)
+                .with_column("table_id", uuid_type, column_kind::static_column)
+                .with_column("keyspace_name", utf8_type, column_kind::static_column)
+                .with_column("table_name", utf8_type, column_kind::static_column)
+                .with_column("source", utf8_type, column_kind::static_column)
+                .with_column("options", map_type_impl::get_instance(utf8_type, utf8_type, false), column_kind::static_column)
+                .with_column("state", utf8_type, column_kind::static_column)
+                .with_column("created_at", timestamp_type, column_kind::static_column)
+                .with_column("started_at", timestamp_type, column_kind::static_column)
+                .with_column("ended_at", timestamp_type, column_kind::static_column)
+                .with_column("attempts", int32_type, column_kind::static_column)
+                // Of the tablet transitions of the current attempt
+                .with_column("session", uuid_type, column_kind::static_column)
+                .with_column("files", list_type_impl::get_instance(utf8_type, false), column_kind::static_column)
+                .with_column("file_index", int32_type, column_kind::static_column)
+                .with_column("username", utf8_type, column_kind::static_column)
+                .with_column("client_address", inet_addr_type, column_kind::static_column)
+                .with_column("write_timestamp", long_type, column_kind::static_column)
+                .with_column("deletion_time", long_type, column_kind::static_column)
+                .with_column("file_size", long_type, column_kind::static_column)
+                .with_column("file_version", utf8_type, column_kind::static_column)
+                .with_column("rows_read", long_type, column_kind::static_column)
+                .with_column("rows_rejected", long_type, column_kind::static_column)
+                .with_column("error", utf8_type, column_kind::static_column)
+                // Set by TRUNCATE: the load must stop and attach nothing more
+                .with_column("cancel_reason", utf8_type, column_kind::static_column)
+                .with_column("statistics", utf8_type, column_kind::static_column)
+                .with_hash_version()
+                .build();
+    }();
+    return schema;
+}
+
+future<std::optional<locator::host_id>> system_keyspace::get_ingest_leader(utils::UUID session) {
+    const auto rows = co_await execute_cql(format("SELECT DISTINCT id, host_id, session FROM system.{}", INGEST_JOBS));
+    for (const auto& row : *rows) {
+        if (row.has("session") && row.has("host_id") && row.get_as<utils::UUID>("session") == session) {
+            co_return locator::host_id(row.get_as<utils::UUID>("host_id"));
+        }
+    }
+    co_return std::nullopt;
+}
+
+future<std::optional<sstring>> system_keyspace::get_ingest_cancel_reason(utils::UUID session) {
+    const auto rows = co_await execute_cql(format("SELECT DISTINCT id, session, cancel_reason FROM system.{}", INGEST_JOBS));
+    for (const auto& row : *rows) {
+        if (row.has("session") && row.get_as<utils::UUID>("session") == session) {
+            co_return row.get_opt<sstring>("cancel_reason");
+        }
+    }
+    co_return std::nullopt;
+}
+
 future<system_keyspace::local_info> system_keyspace::load_local_info() {
     auto msg = co_await execute_cql(format("SELECT host_id, cluster_name, data_center, rack FROM system.{} WHERE key=?", LOCAL), sstring(LOCAL));
 
@@ -2359,7 +2421,7 @@ std::vector<schema_ptr> system_keyspace::all_tables(const db::config& cfg) {
                     cdc_local(),
                     raft(), raft_snapshots(), raft_snapshot_config(), group0_history(), discovery(),
                     topology(), cdc_generations_v3(), topology_requests(), service_levels_v2(), view_build_status_v2(),
-                    dicts(), view_building_tasks(), client_routes(), cdc_streams_state(), cdc_streams_history()
+                    dicts(), view_building_tasks(), client_routes(), ingest_jobs(), cdc_streams_state(), cdc_streams_history()
     });
 
     r.insert(r.end(), {tablets()});
