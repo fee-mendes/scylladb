@@ -219,11 +219,12 @@ void write_clustering_prefix(sstable_version_types v, W& out, const schema& s,
 
 // This range generates a sequence of values that represent information
 // about missing columns for SSTables 3.0 format.
+template <typename Row>
 class missing_columns_input_range
-    : public input_range_base<missing_columns_input_range, uint64_t> {
+    : public input_range_base<missing_columns_input_range<Row>, uint64_t> {
 private:
     const indexed_columns& _columns;
-    const row& _row;
+    const Row& _row;
     mutable uint64_t _current_value = 0;
     mutable size_t _current_index = 0;
     mutable bool _large_mode_produced_size = false;
@@ -235,7 +236,7 @@ private:
     } _mode;
 
 public:
-    missing_columns_input_range(const indexed_columns& columns, const row& row)
+    missing_columns_input_range(const indexed_columns& columns, const Row& row)
         : _columns(columns)
         , _row(row) {
 
@@ -308,9 +309,9 @@ public:
     }
 };
 
-template <typename W>
+template <typename W, typename Row>
 requires Writer<W>
-void write_missing_columns(W& out, const indexed_columns& columns, const row& row) {
+void write_missing_columns(W& out, const indexed_columns& columns, const Row& row) {
     for (const auto value: missing_columns_input_range{columns, row}) {
         write_vint(out, value);
     }
@@ -542,6 +543,26 @@ concept Clustered = requires(T t) {
     { get_kind(t) } -> std::same_as<bound_kind_m>;
 };
 
+// Appends to a buffer that the caller made large enough.
+class flat_writer {
+    char* _pos;
+public:
+    explicit flat_writer(char* pos) noexcept : _pos(pos) {}
+    void write(const char* data, size_t size) noexcept {
+        std::memcpy(_pos, data, size);
+        _pos += size;
+    }
+    char* pos() const noexcept { return _pos; }
+};
+
+// Lets write_missing_columns() read the cells of a live_row_view.
+struct live_row_cells {
+    std::span<const live_row_view::cell> cells;
+    size_t count;
+    size_t size() const { return count; }
+    const live_row_view::cell* find_cell(column_id id) const { return cells[id].is != live_row_view::cell::state::missing ? &cells[id] : nullptr; }
+};
+
 // Used for writing SSTables in 'mc' format.
 class writer : public sstable_writer::writer_impl {
 private:
@@ -651,6 +672,18 @@ private:
 
     // Used to defer writing collections until all atomic cells are written
     std::vector<cdef_and_collection> _collections;
+
+    // State of consume(const live_row_view&).
+    //
+    // The encoded row.
+    std::vector<char> _live_row_buf;
+    // The key of the last row, if it came in as a live_row_view. The promoted index
+    // needs only a few of the keys as objects: see materialize_last_clustering().
+    std::vector<bytes_view::value_type> _last_live_row_key;
+    bool _last_row_was_live_row_view = false;
+    // Whether the values of each column have a length in front, by column id.
+    std::vector<bool> _clustering_has_length;
+    std::vector<bool> _regular_has_length;
 
     tombstone _current_tombstone;
 
@@ -788,6 +821,16 @@ private:
     void maybe_set_pi_first_clustering(const clustering_info& info, tombstone range_tombstone);
     void maybe_add_pi_block();
     void add_pi_block();
+    void materialize_last_clustering() {
+        if (_last_row_was_live_row_view) {
+            _pi_write_m.last_clustering = clustering_info{
+                clustering_key_prefix::from_bytes(bytes_view(_last_live_row_key.data(), _last_live_row_key.size())), bound_kind_m::clustering};
+            _last_row_was_live_row_view = false;
+        }
+    }
+    void write_live_row(const live_row_view& r, uint64_t prev_row_size);
+    // Whether the partition may be cut after the last row.
+    stop_iteration can_split_partition();
     void write_pi_block(const pi_block&);
 
     uint64_t get_data_offset() const {
@@ -929,6 +972,7 @@ private:
         uint64_t pos = _data_writer->offset();
         write_clustered(clustered, pos - _prev_row_start);
         _pi_write_m.last_clustering = std::move(info);
+        _last_row_was_live_row_view = false;
         _prev_row_start = pos;
         maybe_add_pi_block();
     }
@@ -1028,6 +1072,7 @@ public:
     void consume(tombstone t) override;
     stop_iteration consume(static_row&& sr) override;
     stop_iteration consume(clustering_row&& cr) override;
+    stop_iteration consume(const live_row_view& r) override;
     stop_iteration consume(range_tombstone_change&& rtc) override;
     stop_iteration consume_end_of_partition() override;
     void consume_end_of_stream() override;
@@ -1071,6 +1116,7 @@ void writer::maybe_set_pi_first_clustering(const clustering_info& info, tombston
 }
 
 void writer::add_pi_block() {
+    materialize_last_clustering();
     auto block = pi_block{
         *_pi_write_m.first_clustering,
         *_pi_write_m.last_clustering,
@@ -1333,6 +1379,7 @@ void writer::consume_new_partition(const dht::decorated_key& dk) {
     _pi_write_m.partition_tombstone = {};
     _pi_write_m.first_clustering.reset();
     _pi_write_m.last_clustering.reset();
+    _last_row_was_live_row_view = false;
     _pi_write_m.desired_block_size = _pi_write_m.promoted_index_block_size;
     _pi_write_m.auto_scale_threshold = _pi_write_m.promoted_index_auto_scale_threshold;
 
@@ -1845,15 +1892,167 @@ stop_iteration writer::consume(clustering_row&& cr) {
     ensure_static_row_is_written_if_needed();
     write_clustered(cr, _current_tombstone);
 
-    auto can_split_partition_at_clustering_boundary = [this] {
-        // Check there are enough promoted index entries, meaning that current fragment won't
-        // unnecessarily cut the current partition in the middle.
-        bool has_enough_promoted_index_entries = _pi_write_m.promoted_index_size >= 2;
+    return can_split_partition();
+}
 
-        return get_data_offset() > _size_threshold && has_enough_promoted_index_entries;
+stop_iteration writer::can_split_partition() {
+    // Check there are enough promoted index entries, meaning that current fragment won't
+    // unnecessarily cut the current partition in the middle.
+    const bool has_enough_promoted_index_entries = _pi_write_m.promoted_index_size >= 2;
+
+    return stop_iteration(get_data_offset() > _size_threshold && has_enough_promoted_index_entries);
+}
+
+stop_iteration writer::consume(const live_row_view& r) {
+    if (_clustering_has_length.empty() && _regular_has_length.empty()) {
+        throwing_assert(!_write_regular_as_static && !_schema.is_compact_table() && !_schema.is_counter() && _sst_schema.static_columns.empty());
+        for (const auto& c : _schema.clustering_key_columns()) {
+            _clustering_has_length.push_back(!c.type->value_length_if_fixed());
+        }
+        for (const auto& c : _schema.regular_columns()) {
+            throwing_assert(c.is_atomic());
+            _regular_has_length.push_back(!c.type->value_length_if_fixed());
+        }
+    }
+    throwing_assert(!_current_tombstone && r.cells.size() == _regular_has_length.size());
+
+    ensure_tombstone_is_written();
+    if (!_pi_write_m.first_clustering) {
+        maybe_set_pi_first_clustering({clustering_key_prefix::from_bytes(r.clustering_key), bound_kind_m::clustering}, _current_tombstone);
+    }
+    const uint64_t pos = _data_writer->offset();
+    write_live_row(r, pos - _prev_row_start);
+    _last_live_row_key.assign(r.clustering_key.begin(), r.clustering_key.end());
+    _last_row_was_live_row_view = true;
+    _prev_row_start = pos;
+    maybe_add_pi_block();
+    return can_split_partition();
+}
+
+// Must write the same bytes, and collect the same statistics, as write_clustered().
+void writer::write_live_row(const live_row_view& r, uint64_t prev_row_size) {
+    const size_t ck_columns = _clustering_has_length.size();
+    live_row_cells cells{r.cells, 0};
+    size_t values_size = 0;
+    size_t deleted = 0;
+    using cell_state = live_row_view::cell::state;
+    for (const auto& cell : r.cells) {
+        cells.count += cell.is != cell_state::missing;
+        deleted += cell.is == cell_state::deleted;
+        values_size += cell.value.size();
+    }
+    // Flags, clustering blocks and their headers, and the size of the body.
+    const size_t max_head = 1 + r.clustering_key.size() + (2 * ck_columns + 1) * max_vint_length + max_vint_length;
+    // Previous row size, timestamp, missing columns, then flags, length (or deletion time) and value of each cell.
+    const size_t max_body = (3 + r.cells.size()) * max_vint_length + cells.count * (1 + max_vint_length) + values_size;
+    if (_live_row_buf.size() < max_head + max_body) {
+        _live_row_buf.resize(max_head + max_body);
+    }
+
+    char* const body = _live_row_buf.data() + max_head;
+    flat_writer out(body);
+    write_vint(out, prev_row_size);
+    sstables::mc::write_delta_timestamp(out, r.timestamp, _enc_stats);
+    write_missing_columns(out, _sst_schema.regular_columns, cells);
+    uint64_t largest_cell = 0;
+    for (column_id id = 0; id < r.cells.size(); ++id) {
+        const auto& cell = r.cells[id];
+        if (cell.is == cell_state::missing) {
+            continue;
+        }
+        const char* const start = out.pos();
+        auto flags = cell_flags::use_row_timestamp_mask;
+        if (cell.value.empty()) {
+            flags |= cell_flags::has_empty_value_mask;
+        }
+        if (cell.is == cell_state::deleted) {
+            flags |= cell_flags::is_deleted_mask;
+        }
+        write(_sst.get_version(), out, flags);
+        if (cell.is == cell_state::deleted) {
+            sstables::mc::write_delta_local_deletion_time(out, r.deletion_time, _enc_stats);
+        } else if (!cell.value.empty()) {
+            if (_regular_has_length[id]) {
+                write_vint(out, cell.value.size());
+            }
+            out.write(reinterpret_cast<const char*>(cell.value.data()), cell.value.size());
+        }
+        largest_cell = std::max<uint64_t>(largest_cell, out.pos() - start);
+    }
+    const size_t body_size = out.pos() - body;
+
+    flat_writer head(_live_row_buf.data());
+    auto flags = row_flags::has_timestamp;
+    if (cells.count == r.cells.size()) {
+        flags |= row_flags::has_all_columns;
+    }
+    write(_sst.get_version(), head, flags);
+    auto next_component = [p = r.clustering_key] () mutable {
+        const size_t n = read_be<uint16_t>(reinterpret_cast<const char*>(p.data()));
+        const auto v = p.substr(sizeof(uint16_t), n);
+        p.remove_prefix(sizeof(uint16_t) + n);
+        return v;
     };
+    for (size_t i = 0; i < ck_columns; i += clustering_block::max_block_size) {
+        const size_t n = std::min(ck_columns - i, clustering_block::max_block_size);
+        std::array<bytes_view, clustering_block::max_block_size> values;
+        uint64_t header = 0;
+        for (size_t j = 0; j < n; ++j) {
+            values[j] = next_component();
+            if (values[j].empty()) {
+                header |= uint64_t(1) << (j * 2);
+            }
+        }
+        write_vint(head, header);
+        for (size_t j = 0; j < n; ++j) {
+            if (!values[j].empty()) {
+                if (_clustering_has_length[i + j]) {
+                    write_vint(head, values[j].size());
+                }
+                head.write(reinterpret_cast<const char*>(values[j].data()), values[j].size());
+            }
+        }
+    }
+    write_vint(head, uint64_t(body_size));
 
-    return stop_iteration(can_split_partition_at_clustering_boundary());
+    // Close the gap in front of the body, so that the row goes out in one piece.
+    const size_t head_size = head.pos() - _live_row_buf.data();
+    char* const row = body - head_size;
+    std::memmove(row, _live_row_buf.data(), head_size);
+    const size_t row_size = head_size + body_size;
+    _data_writer->write(row, row_size);
+
+    _c_stats.update_timestamp(r.timestamp, is_live::yes);
+    _c_stats.update_live_row_marker_timestamp(r.timestamp);
+    _c_stats.update_ttl(0);
+    _c_stats.update_local_deletion_time(std::numeric_limits<int32_t>::max());
+    _c_stats.cells_count += cells.count;
+    _c_stats.column_count += cells.count;
+    _sst.get_stats().on_cell_writes(cells.count - deleted);
+    for (size_t i = 0; i < deleted; ++i) {
+        _c_stats.update_local_deletion_time_and_tombstone_histogram(r.deletion_time);
+        _sst.get_stats().on_cell_tombstone_write();
+    }
+
+    if (!_partition_min_checked) {
+        const auto ck = clustering_key_prefix::from_bytes(r.clustering_key);
+        maybe_update_partition_min(position_in_partition_view::for_key(ck));
+    }
+    auto& handler = _sst.get_large_data_handler();
+    _cell_size_entry.max_value = std::max(_cell_size_entry.max_value, largest_cell);
+    if (largest_cell > handler.get_cell_threshold_bytes() || row_size > handler.get_row_threshold_bytes()) [[unlikely]] {
+        const auto ck = clustering_key_prefix::from_bytes(r.clustering_key);
+        for (column_id id = 0; id < r.cells.size(); ++id) {
+            if (const auto& cell = r.cells[id]; cell.is == cell_state::live) {
+                const uint64_t length_size = _regular_has_length[id] && !cell.value.empty() ? unsigned_vint::serialized_size(cell.value.size()) : 0;
+                maybe_record_large_cells(_sst, *_partition_key, &ck, _schema.regular_column_at(id), 1 + length_size + cell.value.size(), 0);
+            }
+        }
+        collect_row_stats(row_size, &ck);
+    } else {
+        ++_c_stats.rows_count;
+        _row_size_entry.max_value = std::max<uint64_t>(_row_size_entry.max_value, row_size);
+    }
 }
 
 // Write clustering prefix along with its bound kind and, if not full, its size
@@ -2012,6 +2211,7 @@ stop_iteration writer::consume_end_of_partition() {
 
     // Only the partition's last clustering position can raise the max; the promoted
     // index already holds an owning copy of it.
+    materialize_last_clustering();
     if (const auto& last = _pi_write_m.last_clustering) {
         _collector.update_max(position_of(last->clustering, last->kind));
     }

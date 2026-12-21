@@ -78,6 +78,10 @@ public:
         ++_stats.cell_writes;
     }
 
+    inline void on_cell_writes(uint64_t n) noexcept {
+        _stats.cell_writes += n;
+    }
+
     inline void on_cell_tombstone_write() noexcept {
         ++_stats.cell_tombstone_writes;
     }
