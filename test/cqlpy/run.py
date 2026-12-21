@@ -321,6 +321,7 @@ def run_scylla_cmd(pid, dir):
         '--prometheus-address', ip,
         '--seed-provider-parameters', 'seeds=' + ip,
         '--workdir', dir,
+        '--import-directory', os.path.join(dir, 'import'),
         '--auto-snapshot', '0',
         '--skip-wait-for-gossip-to-settle', '0',
         '--logger-log-level', 'compaction=warn',

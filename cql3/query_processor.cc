@@ -31,6 +31,7 @@
 #include "cql3/statements/eventual_consistency/modification_executor.hh"
 #include "cql3/util.hh"
 #include "cql3/untyped_result_set.hh"
+#include "ingest/service.hh"
 #include "transport/messages/result_message.hh"
 #include "db/config.hh"
 #include "data_dictionary/data_dictionary.hh"
@@ -62,9 +63,10 @@ const std::chrono::minutes prepared_statements_cache::entry_expiry = std::chrono
 struct query_processor::remote {
     remote(service::migration_manager& mm, service::mapreduce_service& fwd,
            service::storage_service& ss, service::raft_group0_client& group0_client,
-           service::strong_consistency::coordinator& _sc_coordinator)
+           service::strong_consistency::coordinator& _sc_coordinator, sharded<ingest::service>& ingest)
             : mm(mm), mapreducer(fwd), ss(ss), group0_client(group0_client)
             , sc_coordinator(_sc_coordinator)
+            , ingest(ingest)
             , gate("query_processor::remote")
     {}
 
@@ -73,6 +75,8 @@ struct query_processor::remote {
     service::storage_service& ss;
     service::raft_group0_client& group0_client;
     service::strong_consistency::coordinator& sc_coordinator;
+    // Starts later than the query processor.
+    sharded<ingest::service>& ingest;
 
     seastar::named_gate gate;
 };
@@ -584,8 +588,17 @@ service::storage_service& query_processor::storage_service() {
 
 void query_processor::start_remote(service::migration_manager& mm, service::mapreduce_service& mapreducer,
                                    service::storage_service& ss, service::raft_group0_client& group0_client,
-                                   service::strong_consistency::coordinator& sc_coordinator) {
-    _remote = std::make_unique<struct remote>(mm, mapreducer, ss, group0_client, sc_coordinator);
+                                   service::strong_consistency::coordinator& sc_coordinator, sharded<ingest::service>& ingest) {
+    _remote = std::make_unique<struct remote>(mm, mapreducer, ss, group0_client, sc_coordinator, ingest);
+}
+
+future<tasks::task_id> query_processor::start_import(ingest::import_request request, ingest::requester who) {
+    auto [remote_, holder] = remote();
+    auto& ingest = remote_.get().ingest;
+    if (!ingest.local_is_initialized()) {
+        throw std::invalid_argument("importing files is not available yet");
+    }
+    co_return co_await ingest.local().start_import(std::move(request), std::move(who));
 }
 
 future<> query_processor::stop_remote() {

@@ -27,6 +27,7 @@
 #include "cql3/stats.hh"
 #include "exceptions/exceptions.hh"
 #include "service/migration_listener.hh"
+#include "tasks/types.hh"
 #include "mutation/timestamp.hh"
 #include "transport/messages/result_message_base.hh"
 #include "service/client_state.hh"
@@ -67,6 +68,12 @@ namespace strong_consistency {
 class coordinator;
 }
 
+}
+
+namespace ingest {
+class service;
+struct import_request;
+struct requester;
 }
 
 namespace cql3 {
@@ -205,8 +212,11 @@ public:
 
     void start_remote(service::migration_manager&, service::mapreduce_service&,
                       service::storage_service& ss, service::raft_group0_client&,
-                      service::strong_consistency::coordinator&);
+                      service::strong_consistency::coordinator&, sharded<ingest::service>&);
     future<> stop_remote();
+
+    // See ingest::service::start_import().
+    future<tasks::task_id> start_import(ingest::import_request, ingest::requester);
 
     data_dictionary::database db() {
         return _db;

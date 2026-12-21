@@ -74,6 +74,8 @@ QUERY      Logs all queries                                                     
 ADMIN      Logs service level operations: create, alter, drop, attach, detach, list.                   CQL
            For :ref:`service level <workload-priorization-service-level-management>`
            auditing.
+
+           Also logs :doc:`IMPORT </cql/dml/import>`, and how each load ended.
 =========  =========================================================================================  ====================
 
 For details on auditing Alternator operations, see :ref:`alternator-auditing`.

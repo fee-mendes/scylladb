@@ -780,3 +780,17 @@ JSON.
 
 `SELECT JSON` and `toJson()` always print all of a tuple's components, with
 `null` for a missing component.
+
+## IMPORT statement
+
+The `IMPORT` statement loads CSV files from the disk of a node into a table.
+The replicas write SSTables directly from the rows of the files, without CQL
+writes, memtables or the commitlog:
+
+```cql
+IMPORT INTO shop.orders FROM 'orders.csv' WITH delimiter = ';' AND nulls = 'delete';
+```
+
+It returns the ID of a task. `system.imports` shows how the load goes, and
+`nodetool tasks` can abort it.
+See {doc}`IMPORT </cql/dml/import>`.

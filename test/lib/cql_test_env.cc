@@ -1120,7 +1120,7 @@ private:
 
             _qp.invoke_on_all([this, &group0_client] (cql3::query_processor& qp) {
                 qp.start_remote(_mm.local(), _mapreduce_service.local(), _ss.local(), group0_client, 
-                    _sc_coordinator.local());
+                    _sc_coordinator.local(), _ingest_service);
             }).get();
             auto stop_qp_remote = defer_verbose_shutdown("query processor remote part", [this] {
                 _qp.invoke_on_all(&cql3::query_processor::stop_remote).get();
