@@ -1393,3 +1393,38 @@ is propagated back to user by the API handler.
 Like `repair`, the `restore` transition does not change token ownership — replicas remain intact.
 Restore transitions are serialized per-tablet like any other transition (invariant [INV-TABL-2]),
 so they do not run concurrently with migrations or repairs on the same tablet.
+
+# Tablet ingest transition
+
+The `ingest` tablet transition keeps the tablets of a table in place while files are loaded into
+it (`IMPORT`, see `ingest/`). It has a single stage, also called `ingest`. Reads and writes go to
+the same replicas as before.
+
+The node that leads a load places the transition itself, like a tablet move, and not with a global
+topology request. So loads of different tables can run at the same time. It first records a new
+session ID in `system.ingest_jobs`. Then it sets the transition with that session on every tablet,
+waiting for those that are in another transition. The same write sets `sstables_repaired_at` to 0,
+for the same reason as in a restore. The write timestamp of the rows is taken only after all
+tablets are held.
+
+The leader does the work, together with the other nodes that have replicas, under topology guards
+of the session. For each tablet the topology coordinator only sends `INGEST_WAIT` to the leader, which it
+finds in `system.ingest_jobs`. The call resolves when the attempt to load ends, with or without success,
+and then the coordinator clears the transition. If the leader is down, or no longer knows the session, the
+coordinator clears the transition too. Deleting the session makes the other nodes stop and
+discard what they have not added to the table yet.
+
+An interrupted load continues with another attempt, which has a new session and places the
+transition again. Between two attempts the tablets are free to move. The rows that are still missing
+may then be older than existing tombstones, so all nodes keep the tombstones of the table until the load
+has ended, see `ingest::service::start()`.
+
+Like `restore`, the transition covers all tablets of the table until the load ends. Migrations, repairs,
+splits and merges of the table wait for it, and so do topology operations which need its tablets to move.
+
+`TRUNCATE` is a global topology request, which the coordinator only takes when no tablet is in a
+transition. So, before it is requested, the node of the `TRUNCATE` sets `cancel_reason` of the
+unfinished loads into the table in `system.ingest_jobs`, and asks their leaders to stop them. The leader
+checks `cancel_reason` under the same group 0 guard with which it places the transition. So either the
+`TRUNCATE` request comes after the transition and waits for it, or the load sees that it was cancelled
+and places nothing. A leader that was not reached thus stops at its next file or attempt.

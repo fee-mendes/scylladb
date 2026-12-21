@@ -162,6 +162,14 @@ future<> unset_load_meter(http_context& ctx) {
     return ctx.http_server.set_routes([&ctx] (routes& r) { unset_load_meter(ctx, r); });
 }
 
+future<> set_server_ingest(http_context& ctx, sharded<ingest::service>& ingest) {
+    return ctx.http_server.set_routes([&ctx, &ingest] (routes& r) { set_ingest(ctx, r, ingest); });
+}
+
+future<> unset_server_ingest(http_context& ctx) {
+    return ctx.http_server.set_routes([&ctx] (routes& r) { unset_ingest(ctx, r); });
+}
+
 future<> set_server_sstables_loader(http_context& ctx, sharded<sstables_loader>& sst_loader) {
     return ctx.http_server.set_routes([&ctx, &sst_loader] (routes& r) { set_sstables_loader(ctx, r, sst_loader); });
 }

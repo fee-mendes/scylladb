@@ -55,6 +55,7 @@ set(idl_headers
   snapshot_backup.idl.hh
   sstable_dicts.idl.hh
   sstables.idl.hh
+  ingest.idl.hh
   sstables_loader.idl.hh
   storage_proxy.idl.hh
   storage_service.idl.hh

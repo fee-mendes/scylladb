@@ -898,6 +898,134 @@
           ]
       },
       {
+         "path":"/storage_service/ingest",
+         "operations":[
+            {
+               "method":"POST",
+               "summary":"Starts a task that loads a CSV, JSON or Parquet file into a table by writing sstables directly, and returns its id for /task_manager. The table system.imports has the results (prototype)",
+               "type":"string",
+               "nickname":"ingest",
+               "produces":[
+                  "application/json"
+               ],
+               "parameters":[
+                     {
+                        "name":"keyspace",
+                        "description":"Name of the keyspace to load into",
+                        "required":true,
+                        "allowMultiple":false,
+                        "type":"string",
+                        "paramType":"query"
+                     },
+                     {
+                        "name":"table",
+                        "description":"Name of the table to load into",
+                        "required":true,
+                        "allowMultiple":false,
+                        "type":"string",
+                        "paramType":"query"
+                     },
+                     {
+                        "name":"source",
+                        "description":"Path of a file on this node, URL of an object (s3://bucket/key or gs://bucket/key), or HTTP or HTTPS URL that import_url_prefixes allows. The last part of a path, or the key of an object, may have the wildcards *, ? and [...]. The first line of a CSV file names the columns. Give this or sources",
+                        "required":false,
+                        "allowMultiple":false,
+                        "type":"string",
+                        "paramType":"query"
+                     },
+                     {
+                        "name":"sources",
+                        "description":"A JSON array of names like source, for several files. The files are loaded in the order of their names, and the rows of later ones win",
+                        "required":false,
+                        "allowMultiple":false,
+                        "type":"string",
+                        "paramType":"query"
+                     },
+                     {
+                        "name":"endpoint",
+                        "description":"The entry of object_storage_endpoints that has the object. Needed only if several have its type",
+                        "required":false,
+                        "allowMultiple":false,
+                        "type":"string",
+                        "paramType":"query"
+                     },
+                     {
+                        "name":"format",
+                        "description":"csv, json or parquet. By default the extension of the file name decides",
+                        "required":false,
+                        "allowMultiple":false,
+                        "type":"string",
+                        "paramType":"query"
+                     },
+                     {
+                        "name":"strategy",
+                        "description":"How to sort the rows: runs or spill",
+                        "required":false,
+                        "allowMultiple":false,
+                        "type":"string",
+                        "paramType":"query"
+                     },
+                     {
+                        "name":"delimiter",
+                        "description":"The field delimiter of a CSV file. By default a tab for .tsv files, otherwise a comma",
+                        "required":false,
+                        "allowMultiple":false,
+                        "type":"string",
+                        "paramType":"query"
+                     },
+                     {
+                        "name":"buffer_mb",
+                        "description":"At most this memory for rows that wait to be sorted, per shard, in MiB. All loads of a shard share the memory that import_memory_fraction sets, which may allow less",
+                        "required":false,
+                        "allowMultiple":false,
+                        "type":"long",
+                        "paramType":"query"
+                     },
+                     {
+                        "name":"bucket_mb",
+                        "description":"Size of the token sub-ranges of the spill strategy, in MiB",
+                        "required":false,
+                        "allowMultiple":false,
+                        "type":"long",
+                        "paramType":"query"
+                     },
+                     {
+                        "name":"spill_dir",
+                        "description":"Directory for the files of the spill strategy",
+                        "required":false,
+                        "allowMultiple":false,
+                        "type":"string",
+                        "paramType":"query"
+                     },
+                     {
+                        "name":"compress_spill",
+                        "description":"Whether to compress the files of the spill strategy: 1 (default) or 0",
+                        "required":false,
+                        "allowMultiple":false,
+                        "type":"long",
+                        "paramType":"query"
+                     },
+                     {
+                        "name":"nulls",
+                        "description":"What a null in the file does to the value that the row already has. keep (default): nothing. delete: it deletes the value, as INSERT does. As in INSERT JSON, a key that a JSON object lacks is null too. Columns that a CSV or Parquet file lacks are never changed",
+                        "required":false,
+                        "allowMultiple":false,
+                        "type":"string",
+                        "paramType":"query"
+                     },
+                     {
+                        "name":"max_rejected_rows",
+                        "description":"The load fails once more rows than this are invalid",
+                        "required":false,
+                        "allowMultiple":false,
+                        "type":"long",
+                        "paramType":"query"
+                     }
+               ]
+            }
+         ]
+      },
+      {
           "path":"/storage_service/restore",
           "operations":[
               {

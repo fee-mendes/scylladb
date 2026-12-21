@@ -136,6 +136,7 @@ write_replica_set_selector get_selector_for_writes(tablet_transition_stage stage
             return write_replica_set_selector::previous;
         case tablet_transition_stage::end_migration:
             return write_replica_set_selector::next;
+        case tablet_transition_stage::ingest:
         case tablet_transition_stage::restore:
             return write_replica_set_selector::previous;
         case tablet_transition_stage::restore_repair:
@@ -177,6 +178,7 @@ read_replica_set_selector get_selector_for_reads(tablet_transition_stage stage) 
             return read_replica_set_selector::previous;
         case tablet_transition_stage::end_migration:
             return read_replica_set_selector::next;
+        case tablet_transition_stage::ingest:
         case tablet_transition_stage::restore:
             return read_replica_set_selector::previous;
         case tablet_transition_stage::restore_repair:
@@ -246,6 +248,9 @@ tablet_migration_streaming_info get_migration_streaming_info(const locator::topo
 
             return result;
         }
+        case tablet_transition_kind::ingest:
+            result.written_to = std::unordered_set<tablet_replica>(tinfo.replicas.begin(), tinfo.replicas.end());
+            return result;
         case tablet_transition_kind::repair: {
             auto s = std::unordered_set<tablet_replica>(tinfo.replicas.begin(), tinfo.replicas.end());
             result.stream_weight = locator::tablet_migration_stream_weight_repair;
@@ -395,6 +400,7 @@ tablet_storage_state get_tablet_storage_state(const tablet_replica& replica, con
         case tablet_transition_stage::sc_remove_pending:                       [[fallthrough]];
         case tablet_transition_stage::repair:                                  [[fallthrough]];
         case tablet_transition_stage::end_repair:                              [[fallthrough]];
+        case tablet_transition_stage::ingest:                                  [[fallthrough]];
         case tablet_transition_stage::restore:                                 [[fallthrough]];
         case tablet_transition_stage::restore_repair:
             return as_replica;
@@ -1092,6 +1098,7 @@ static const std::unordered_map<tablet_transition_stage, sstring> tablet_transit
     {tablet_transition_stage::end_migration, "end_migration"},
     {tablet_transition_stage::restore, "restore"},
     {tablet_transition_stage::restore_repair, "restore_repair"},
+    {tablet_transition_stage::ingest, "ingest"},
 };
 
 static const std::unordered_map<sstring, tablet_transition_stage> tablet_transition_stage_from_name = std::invoke([] {
@@ -1120,6 +1127,7 @@ bool can_cancel_tablet_transition(tablet_transition_stage stage) {
         case tablet_transition_stage::revert_migration:
         case tablet_transition_stage::end_migration:
         case tablet_transition_stage::end_repair:
+        case tablet_transition_stage::ingest:
         case tablet_transition_stage::restore:
         case tablet_transition_stage::restore_repair:
             return false;
@@ -1158,6 +1166,7 @@ static const std::unordered_map<tablet_transition_kind, sstring> tablet_transiti
         {tablet_transition_kind::rebuild_v2, "rebuild_v2"},
         {tablet_transition_kind::repair, "repair"},
         {tablet_transition_kind::restore, "restore"},
+        {tablet_transition_kind::ingest, "ingest"},
 };
 
 static const std::unordered_map<sstring, tablet_transition_kind> tablet_transition_kind_from_name = std::invoke([] {
@@ -1508,6 +1517,7 @@ std::optional<uint64_t> load_stats::get_tablet_size_in_transition(host_id host, 
             }
             case tablet_transition_kind::intranode_migration:
                 [[fallthrough]];
+            case tablet_transition_kind::ingest:
             case tablet_transition_kind::restore:
                 [[fallthrough]];
             case tablet_transition_kind::repair:

@@ -43,6 +43,7 @@ class client_routes_service;
 } // namespace service
 
 class sstables_loader;
+namespace ingest { class service; }
 
 namespace streaming {
 class stream_manager;
@@ -131,6 +132,8 @@ future<> set_server_sstable_dicts(http_context& ctx, sharded<sstables::dictionar
 future<> unset_server_sstable_dicts(http_context& ctx);
 future<> set_server_client_routes(http_context& ctx, sharded<service::client_routes_service>& cr);
 future<> unset_server_client_routes(http_context& ctx);
+future<> set_server_ingest(http_context& ctx, sharded<ingest::service>& ingest);
+future<> unset_server_ingest(http_context& ctx);
 future<> set_server_sstables_loader(http_context& ctx, sharded<sstables_loader>& sst_loader);
 future<> unset_server_sstables_loader(http_context& ctx);
 future<> set_server_view_builder(http_context& ctx, sharded<db::view::view_builder>& vb, sharded<gms::gossiper>& g);

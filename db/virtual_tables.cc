@@ -51,6 +51,7 @@
 #include "replica/exceptions.hh"
 #include "service/paxos/paxos_state.hh"
 #include "idl/storage_proxy.dist.hh"
+#include "ingest/service.hh"
 #include "vector_search/vector_store_client.hh"
 
 using namespace locator;
@@ -141,6 +142,101 @@ public:
 
         for (auto& m : muts) {
             mutation_sink(m.unfreeze(schema()));
+        }
+    }
+};
+
+// The loads of files, from the journal. The node that runs a load also knows its
+// progress.
+class imports_table : public memtable_filling_virtual_table {
+    sharded<ingest::service>& _ingest;
+public:
+    explicit imports_table(sharded<ingest::service>& ingest)
+        : memtable_filling_virtual_table(build_schema())
+        , _ingest(ingest)
+    {}
+
+    static schema_ptr build_schema() {
+        auto id = generate_legacy_id(system_keyspace::NAME, "imports");
+        return schema_builder(this_smp_shard_count(), system_keyspace::NAME, "imports", std::make_optional(id))
+            .with_column("task_id", uuid_type, column_kind::partition_key)
+            .with_column("host_id", uuid_type)
+            .with_column("keyspace_name", utf8_type)
+            .with_column("table_name", utf8_type)
+            .with_column("source", utf8_type)
+            .with_column("username", utf8_type)
+            .with_column("client_address", inet_addr_type)
+            .with_column("state", utf8_type)
+            .with_column("progress", double_type)
+            .with_column("rows", long_type)
+            .with_column("rejected_rows", long_type)
+            .with_column("error", utf8_type)
+            .with_column("created_at", timestamp_type)
+            .with_column("started_at", timestamp_type)
+            .with_column("ended_at", timestamp_type)
+            .with_column("statistics", utf8_type)
+            .with_column("files", list_type_impl::get_instance(utf8_type, false))
+            .with_column("files_done", int32_type)
+            .with_hash_version()
+            .build();
+    }
+
+    future<> execute(std::function<void(mutation)> mutation_sink) override {
+        // The service starts later than the virtual tables.
+        if (!_ingest.local_is_initialized()) {
+            co_return;
+        }
+        for (const auto& [job, progress] : co_await _ingest.local().loads()) {
+            mutation m(schema(), partition_key::from_single_value(*schema(), data_value(job.id.uuid()).serialize_nonnull()));
+            row& cr = m.partition().clustered_row(*schema(), clustering_key::make_empty()).cells();
+            set_cell(cr, "host_id", job.host.uuid());
+            set_cell(cr, "keyspace_name", job.keyspace);
+            set_cell(cr, "table_name", job.table);
+            set_cell(cr, "source", ingest::printable_name(job.options.path));
+            set_cell(cr, "state", sstring(ingest::to_string(job.state)));
+            set_cell(cr, "created_at", job.created_at);
+            if (!job.requester.username.empty()) {
+                set_cell(cr, "username", job.requester.username);
+            }
+            set_cell(cr, "client_address", job.requester.client);
+            if (progress) {
+                set_cell(cr, "progress", progress->percent());
+                set_cell(cr, "rows", int64_t(progress->rows));
+                set_cell(cr, "rejected_rows", int64_t(progress->rejected));
+            } else if (job.ended()) {
+                if (job.state == ingest::load_state::done) {
+                    set_cell(cr, "progress", 100.0);
+                }
+                set_cell(cr, "rows", int64_t(job.rows));
+                set_cell(cr, "rejected_rows", int64_t(job.rejected));
+            }
+            if (!job.error.empty()) {
+                set_cell(cr, "error", job.error);
+            }
+            if (!job.statistics.empty()) {
+                set_cell(cr, "statistics", job.statistics);
+            }
+            {
+                std::vector<data_value> names;
+                for (const auto& f : job.files) {
+                    names.emplace_back(ingest::printable_name(f));
+                }
+                set_cell(cr, "files", make_list_value(list_type_impl::get_instance(utf8_type, false), std::move(names)));
+            }
+            if (progress) {
+                set_cell(cr, "files_done", int32_t(progress->finished ? job.files.size() : progress->files_done));
+            } else if (job.state == ingest::load_state::done) {
+                set_cell(cr, "files_done", int32_t(job.files.size()));
+            } else {
+                set_cell(cr, "files_done", int32_t(job.checkpoint.file_index));
+            }
+            if (job.started_at != db_clock::time_point()) {
+                set_cell(cr, "started_at", job.started_at);
+            }
+            if (job.ended_at != db_clock::time_point()) {
+                set_cell(cr, "ended_at", job.ended_at);
+            }
+            mutation_sink(std::move(m));
         }
     }
 };
@@ -2309,6 +2405,7 @@ future<> initialize_virtual_tables(
         sharded<service::tablet_allocator>& tablet_allocator,
         sharded<netw::messaging_service>& ms,
         sharded<vector_search::vector_store_client>& vsc,
+        sharded<ingest::service>& ingest,
         db::config& cfg,
         gms::feature_service& feat) {
     co_await smp::invoke_on_all([&] () -> future<> {
@@ -2334,6 +2431,7 @@ future<> initialize_virtual_tables(
         co_await add_table(std::make_unique<cdc_timestamps_table>(db, dist_ss.local()));
         co_await add_table(std::make_unique<cdc_streams_table>(db, dist_ss.local()));
         co_await add_table(std::make_unique<custom_indexes_table>(db, vsc));
+        co_await add_table(std::make_unique<imports_table>(ingest));
 
         db.find_column_family(system_keyspace::size_estimates()).set_virtual_reader(mutation_source(db::size_estimates::virtual_reader(db, sys_ks.local())));
         db.find_column_family(system_keyspace::views_builds_in_progress()).set_virtual_reader(mutation_source(db::view::build_progress_virtual_reader(db)));

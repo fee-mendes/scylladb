@@ -32,6 +32,10 @@ namespace seastar::metrics {
 class metric_groups;
 }
 
+namespace sstables {
+struct sstable_files_snapshot;
+}
+
 namespace db {
 namespace view {
 class view_building_worker;
@@ -201,6 +205,11 @@ public:
 // For object-storage tables, it takes a snapshot and sends per-SSTable
 // CLONE_SSTABLE RPCs instead of byte-streaming via STREAM_BLOB.
 future<stream_files_response> tablet_stream_files_handler(replica::database& db, db::view::view_building_worker& vbw, netw::messaging_service& ms, streaming::stream_files_request req);
+
+// Sends one sstable, whose files are open, to the targets, where it is added to the table.
+// Returns the number of bytes sent. The targets must know ops_id, see mark_tablet_stream_start().
+future<size_t> stream_sstable(netw::messaging_service& ms, replica::table& table, sstables::sstable_files_snapshot sst, std::vector<node_and_shard> targets,
+        file_stream_id ops_id, service::frozen_topology_guard topo_guard);
 
 // The handler for the CLONE_SSTABLE verb. The destination node performs a
 // server-side S3/GCS CopyObject for a single SSTable and loads the clone.

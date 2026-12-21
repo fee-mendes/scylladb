@@ -110,6 +110,7 @@
 #include "gms/feature_service.hh"
 #include "replica/distributed_loader.hh"
 #include "sstables_loader.hh"
+#include "ingest/service.hh"
 #include "cql3/cql_config.hh"
 #include "transport/controller.hh"
 #include "service/memory_limiter.hh"
@@ -857,6 +858,7 @@ To start the scylla server proper, simply invoke as: scylla server (or just scyl
     sharded<service::memory_limiter> service_memory_limiter;
     sharded<repair_service> repair;
     sharded<sstables_loader> sst_loader;
+    sharded<ingest::service> ingest_service;
     sharded<streaming::stream_manager> stream_manager;
     sharded<service::mapreduce_service> mapreduce_service;
     sharded<gms::gossiper> gossiper;
@@ -896,7 +898,7 @@ To start the scylla server proper, simply invoke as: scylla server (or just scyl
         return seastar::async([&app, cfg, ext, &disk_space_monitor_shard0, &cm, &sstm, &db, &qp, &bm, &proxy, &mapreduce_service, &mm, &mm_notifier, &ctx, &opts, &dirs,
                 &prometheus_server, &cf_cache_hitrate_calculator, &load_meter, &feature_service, &gossiper, &snitch,
                 &token_metadata, &erm_factory, &snapshot_ctl, &messaging, &sst_dir_semaphore, &raft_gr, &service_memory_limiter,
-                &repair, &sst_loader, &auth_cache, &ss, &lifecycle_notifier, &stream_manager, &task_manager, &rpc_dict_training_worker, &vector_store_client] {
+                &repair, &sst_loader, &ingest_service, &auth_cache, &ss, &lifecycle_notifier, &stream_manager, &task_manager, &rpc_dict_training_worker, &vector_store_client] {
           try {
               if (opts.contains("relabel-config-file") && !opts["relabel-config-file"].as<sstring>().empty()) {
                   // calling update_relabel_config_from_file can cause an exception that would stop startup
@@ -2241,13 +2243,13 @@ To start the scylla server proper, simply invoke as: scylla server (or just scyl
             checkpoint(stop_signal, "initializing query processor remote part");
             // TODO: do this together with proxy.start_remote(...)
             qp.invoke_on_all(&cql3::query_processor::start_remote, std::ref(mm), std::ref(mapreduce_service),
-                             std::ref(ss), std::ref(group0_client), std::ref(sc_coordinator)).get();
+                             std::ref(ss), std::ref(group0_client), std::ref(sc_coordinator), std::ref(ingest_service)).get();
             auto stop_qp_remote = defer_verbose_shutdown("query processor remote part", [&qp] {
                 qp.invoke_on_all(&cql3::query_processor::stop_remote).get();
             });
 
             checkpoint(stop_signal, "initializing virtual tables");
-            db::initialize_virtual_tables(db, ss, gossiper, raft_gr, sys_ks, tablet_allocator, messaging, vector_store_client, *cfg, feature_service.local()).get();
+            db::initialize_virtual_tables(db, ss, gossiper, raft_gr, sys_ks, tablet_allocator, messaging, vector_store_client, ingest_service, *cfg, feature_service.local()).get();
 
             // #293 - do not stop anything
             // engine().at_exit([&qp] { return qp.stop(); });
@@ -2394,6 +2396,24 @@ To start the scylla server proper, simply invoke as: scylla server (or just scyl
 
             checkpoint(stop_signal, "loading non-system sstables");
             replica::distributed_loader::init_non_system_keyspaces(db, proxy, sys_ks, group0_client, stop_signal.as_local_abort_source()).get();
+
+            // Before the commit log is replayed and compaction starts.
+            checkpoint(stop_signal, "starting ingest service");
+            ingest_service.start(std::ref(db), std::ref(task_manager), seastar::sharded_parameter([&qp] { return std::ref(qp.local()); }),
+                    std::ref(group0_client), seastar::sharded_parameter([&feature_service] { return std::ref(feature_service.local()); }),
+                    std::ref(messaging), std::ref(ss), seastar::sharded_parameter([&gossiper] { return std::ref(gossiper.local()); })).get();
+            auto stop_ingest = defer_verbose_shutdown("ingest service", [&ingest_service] {
+                ingest_service.stop().get();
+            });
+            ingest_service.local().start(dbcfg.streaming_scheduling_group).get();
+            proxy.invoke_on_all([&ingest_service] (service::storage_proxy& p) {
+                p.set_truncate_listener([&ingest_service] (table_id id) {
+                    return ingest_service.local().cancel_loads_into(id, "the table was truncated");
+                });
+            }).get();
+            auto unset_truncate_listener = defer_verbose_shutdown("truncate listener", [&proxy] {
+                proxy.invoke_on_all([] (service::storage_proxy& p) { p.set_truncate_listener({}); }).get();
+            });
 
             checkpoint(stop_signal, "recovering logstor");
             db.invoke_on_all([] (replica::database& db) {
@@ -2668,6 +2688,11 @@ To start the scylla server proper, simply invoke as: scylla server (or just scyl
             api::set_server_sstables_loader(ctx, sst_loader).get();
             auto stop_sstl_api = defer_verbose_shutdown("sstables loader API", [&ctx] {
                 api::unset_server_sstables_loader(ctx).get();
+            });
+
+            api::set_server_ingest(ctx, ingest_service).get();
+            auto stop_ingest_api = defer_verbose_shutdown("ingest API", [&ctx] {
+                api::unset_server_ingest(ctx).get();
             });
 
             /*
@@ -3076,6 +3101,14 @@ To start the scylla server proper, simply invoke as: scylla server (or just scyl
             auto do_drain = defer_verbose_shutdown("local storage", [&ss] {
                 ss.local().drain_on_shutdown().get();
             });
+
+            checkpoint(stop_signal, "continuing the loads of files");
+            auto drain_ingest = defer_verbose_shutdown("loads of files", [&ingest_service] {
+                ingest_service.invoke_on_all(&ingest::service::drain).get();
+            });
+            with_scheduling_group(dbcfg.streaming_scheduling_group, [&ingest_service] {
+                return ingest_service.local().resume();
+            }).get();
 
             auth_service.local().ensure_superuser_is_created().get();
             ss.local().register_protocol_server(cql_server_ctl, cfg->start_native_transport()).get();

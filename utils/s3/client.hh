@@ -103,6 +103,7 @@ using object_metadata = std::unordered_map<sstring, sstring>;
 // alongside them, S3 reports those through get_object_stats().
 struct object_info {
     object_metadata metadata;
+    uint64_t size = 0;
     // The object's ETag exactly as S3 reports it, i.e. wrapped in double quotes
     // (RFC 9110 entity-tag). Treat it as an opaque change detector: whether it
     // is the MD5 of the content depends on how the object was uploaded and

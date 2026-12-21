@@ -1044,6 +1044,12 @@ private:
     future<bool> try_transit_tablet(table_id, dht::token, noncopyable_function<sstring(group0_update_collector&, const locator::tablet_map& tmap, api::timestamp_type)> prepare_mutations);
     future<service::group0_guard> get_guard_for_tablet_update();
     future<bool> exec_tablet_update(service::group0_guard guard, group0_update_collector updates, sstring reason);
+public:
+    // Puts all tablets of the table into the ingest transition, after their current
+    // transitions, if any. The topology coordinator ends it when the load with this
+    // session ends, see get_ingest_leader().
+    future<> hold_tablets_for_ingest(table_id table, service::session_id session, abort_source& as);
+private:
     // Adds the revocation of every pending split and merge decision to `updates`.
     future<> add_resize_decision_revocations(group0_update_collector& updates, const group0_guard& guard);
 public:

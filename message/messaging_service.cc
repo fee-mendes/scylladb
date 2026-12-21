@@ -144,6 +144,7 @@
 #include "idl/strong_consistency/groups_manager.dist.impl.hh"
 #include "gms/feature_service.hh"
 #include "utils/error_injection.hh"
+#include "idl/ingest.dist.impl.hh"
 #include "idl/sstables_loader.dist.impl.hh"
 
 namespace netw {
@@ -830,6 +831,20 @@ static constexpr unsigned do_get_rpc_client_idx(messaging_verb verb) {
     case messaging_verb::SYNC_RAFT_GROUP_CONFIG:
     case messaging_verb::TRUNCATE_STRONGLY_CONSISTENT_TABLET:
     case messaging_verb::CLEAR_SNAPSHOT_DIRECTORY:
+    case messaging_verb::INGEST_HOLD_TOMBSTONES:
+    case messaging_verb::INGEST_PREPARE:
+    case messaging_verb::INGEST_BUILD:
+    case messaging_verb::INGEST_READ:
+    case messaging_verb::INGEST_INPUT_DONE:
+    case messaging_verb::INGEST_ABORT:
+    case messaging_verb::INGEST_END:
+    case messaging_verb::INGEST_ROWS:
+    case messaging_verb::INGEST_CLAIM_SPLIT:
+    case messaging_verb::INGEST_RESOLVE_STATE:
+    case messaging_verb::INGEST_FAIL_SPLITS:
+    case messaging_verb::INGEST_TABLETS_FINISHED:
+    case messaging_verb::INGEST_WAIT:
+    case messaging_verb::INGEST_CANCEL:
         return 1;
     case messaging_verb::CLIENT_ID:
     case messaging_verb::MUTATION:

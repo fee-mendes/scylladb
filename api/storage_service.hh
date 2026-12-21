@@ -27,6 +27,7 @@ class system_keyspace;
 namespace netw { class messaging_service; }
 class repair_service;
 class sstables_loader;
+namespace ingest { class service; }
 
 namespace gms {
 
@@ -52,6 +53,8 @@ std::optional<std::chrono::seconds> validate_ttl(const std::string& value);
 
 void set_storage_service(http_context& ctx, httpd::routes& r, sharded<service::storage_service>& ss, sharded<db::snapshot_ctl>&, service::raft_group0_client&);
 void unset_storage_service(http_context& ctx, httpd::routes& r);
+void set_ingest(http_context& ctx, httpd::routes& r, sharded<ingest::service>& ingest);
+void unset_ingest(http_context& ctx, httpd::routes& r);
 void set_sstables_loader(http_context& ctx, httpd::routes& r, sharded<sstables_loader>& sst_loader);
 void unset_sstables_loader(http_context& ctx, httpd::routes& r);
 void set_view_builder(http_context& ctx, httpd::routes& r, sharded<db::view::view_builder>& vb, sharded<gms::gossiper>& g);

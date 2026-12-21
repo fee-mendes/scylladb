@@ -85,6 +85,7 @@
 #include "utils/updateable_value.hh"
 #include "repair/repair.hh"
 #include "idl/repair.dist.hh"
+#include "idl/ingest.dist.hh"
 #include "idl/sstables_loader.dist.hh"
 
 #include "service/topology_coordinator.hh"
@@ -2185,6 +2186,7 @@ class topology_coordinator : public endpoint_lifecycle_subscriber
         background_action_holder repair_update_compaction_ctrl;
         background_action_holder restore;
         background_action_holder restore_repair;
+        background_action_holder ingest;
         std::unordered_map<locator::tablet_transition_stage, background_action_holder> barriers;
         // Driving the tablet's raft group to the configuration a stage implies, for
         // the stages of a strongly consistent migration which change it. Per tablet
@@ -3477,6 +3479,23 @@ class topology_coordinator : public endpoint_lifecycle_subscriber
                     }
                 }
                     break;
+                case locator::tablet_transition_stage::ingest:
+                    // The node that leads the load does all the work, under the session of
+                    // the transition. Here we only wait until it ends. If the leader is lost,
+                    // deleting the session stops the other nodes that take part.
+                    if (action_failed(tablet_state.ingest) || advance_in_background(gid, tablet_state.ingest, "ingest",
+                            [this, session = trinfo.session_id] (this auto) -> future<> {
+                        const auto leader = co_await _sys_ks.get_ingest_leader(session.uuid());
+                        if (!leader || !_gossiper.is_alive(*leader)) {
+                            throw std::runtime_error("the node that leads the load is down");
+                        }
+                        co_await ser::ingest_rpc_verbs::send_ingest_wait(&_messaging, *leader, _as, session.uuid());
+                    })) {
+                        rtlogger.debug("Clearing ingest transition for {}", gid);
+                        _tablets.erase(gid);
+                        get_mutation_builder().del_transition(last_token, _feature_service).del_session(last_token);
+                    }
+                    break;
                 case locator::tablet_transition_stage::restore: {
                     if (trinfo.snapshot_name.empty()) {
                         on_internal_error(rtlogger, format("Cannot handle restore transition without snapshot name for tablet {}", gid));
@@ -3769,6 +3788,7 @@ class topology_coordinator : public endpoint_lifecycle_subscriber
                 break;
             case locator::tablet_transition_kind::repair:
                 [[fallthrough]];
+            case locator::tablet_transition_kind::ingest:
             case locator::tablet_transition_kind::restore:
                 [[fallthrough]];
             case locator::tablet_transition_kind::intranode_migration:

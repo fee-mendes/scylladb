@@ -5546,6 +5546,7 @@ static bool intranode_migration_needs_clone_on_startup(locator::tablet_transitio
         case locator::tablet_transition_stage::sc_remove_pending:
         case locator::tablet_transition_stage::repair:
         case locator::tablet_transition_stage::end_repair:
+        case locator::tablet_transition_stage::ingest:
         case locator::tablet_transition_stage::restore:
         case locator::tablet_transition_stage::restore_repair:
             return false;
@@ -6310,6 +6311,73 @@ future<> storage_service::del_tablet_replica(table_id table, dht::token token, l
 
         return reason;
     });
+}
+
+future<> storage_service::hold_tablets_for_ingest(table_id table, service::session_id session, abort_source& as) {
+    auto holder = _async_gate.hold();
+    // group0 is only set on shard 0.
+    SCYLLA_ASSERT(this_shard_id() == 0);
+
+    auto wake_up = [this] () noexcept { _topology_state_machine.event.broadcast(); };
+    auto subscription = as.subscribe(wake_up);
+    while (true) {
+        as.check();
+        auto guard = co_await _group0->client().start_operation(_group0_as, raft_timeout{});
+        const auto& topology = _topology_state_machine._topology;
+        const bool busy = topology.is_busy();
+        if (busy && *topology.tstate != topology::transition_state::tablet_draining && *topology.tstate != topology::transition_state::tablet_migration) {
+            release_guard(std::move(guard));
+            co_await _topology_state_machine.event.when();
+            continue;
+        }
+        if (!get_token_metadata().tablets().has_tablet_map(table)) {
+            throw std::runtime_error("the table was dropped");
+        }
+        // Under the guard, so a TRUNCATE that cancelled the load either sees these
+        // tablets in the transition, and waits, or the load sees the cancellation.
+        if (auto why = co_await _sys_ks.local().get_ingest_cancel_reason(session.uuid())) {
+            throw std::runtime_error(fmt::format("the load was cancelled: {}", *why));
+        }
+        const auto tmptr = get_token_metadata_ptr();
+        const auto& tmap = tmptr->tablets().get_tablet_map(table);
+        auto builder = tablet_mutation_builder_for_base_table(guard.write_timestamp(), table);
+        size_t free = 0, taken = 0;
+        co_await tmap.for_each_tablet([&] (locator::tablet_id tid, const locator::tablet_info& info) {
+            const auto* trinfo = tmap.get_tablet_transition_info(tid);
+            if (!trinfo) {
+                ++free;
+                // As in a restore, nothing in the tablet counts as repaired: compacting only the
+                // repaired sstables could otherwise purge a tombstone without seeing the older
+                // data that is loaded.
+                builder.set_stage(tmap.get_last_token(tid), locator::tablet_transition_stage::ingest)
+                        .set_new_replicas(tmap.get_last_token(tid), info.replicas)
+                        .set_transition(tmap.get_last_token(tid), locator::tablet_transition_kind::ingest)
+                        .set_session(tmap.get_last_token(tid), session)
+                        .set_sstables_repair_at(tmap.get_last_token(tid), 0);
+            } else if (trinfo->session_id != session) {
+                ++taken;
+            }
+            return make_ready_future<>();
+        });
+        if (!free && !taken) {
+            break;
+        }
+        if (!free) {
+            release_guard(std::move(guard));
+            co_await _topology_state_machine.event.when();
+            continue;
+        }
+        group0_update_collector updates;
+        co_await updates.add(builder.build());
+        if (!busy) {
+            updates.emplace_back(topology_mutation_builder(guard.write_timestamp())
+                    .set_transition_state(topology::transition_state::tablet_migration)
+                    .build());
+        }
+        co_await exec_tablet_update(std::move(guard), std::move(updates), format("Holding {} tablets of table {} to load a file", free, table));
+    }
+    // The session has to be open on the other nodes too.
+    co_await _group0->client().send_group0_read_barrier_to_live_members();
 }
 
 future<> storage_service::abort_restore_tablets(table_id table) {
@@ -7496,6 +7564,9 @@ void storage_service::init_messaging_service() {
                 }
                 if (ss._feature_service.client_routes) {
                     additional_tables.push_back(db::system_keyspace::client_routes()->id());
+                }
+                if (ss._feature_service.bulk_ingest) {
+                    additional_tables.push_back(db::system_keyspace::ingest_jobs()->id());
                 }
             }
 

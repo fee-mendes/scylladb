@@ -218,6 +218,7 @@ public:
     static constexpr auto DICTS = "dicts";
     static constexpr auto VIEW_BUILDING_TASKS = "view_building_tasks";
     static constexpr auto CLIENT_ROUTES = "client_routes";
+    static constexpr auto INGEST_JOBS = "ingest_jobs";
     static constexpr auto VERSIONS = "versions";
     static constexpr auto ONE_ROW = "one_row";
     static constexpr auto BATCHES = "batches";
@@ -275,6 +276,7 @@ public:
     static schema_ptr dicts();
     static schema_ptr view_building_tasks();
     static schema_ptr client_routes();
+    static schema_ptr ingest_jobs();
     static schema_ptr views_builds_in_progress();
     static schema_ptr scylla_views_builds_in_progress();
 
@@ -712,6 +714,10 @@ public:
     future<service::topology_request_state> get_topology_request_state(utils::UUID id, bool require_entry);
     topology_requests_entry topology_request_row_to_entry(utils::UUID id, const cql3::untyped_result_set_row& row);
     future<topology_requests_entry> get_topology_request_entry(utils::UUID id);
+    // The node that leads the load of a file that runs under this session.
+    future<std::optional<locator::host_id>> get_ingest_leader(utils::UUID session);
+    // Why the load with this session must stop, if it must
+    future<std::optional<sstring>> get_ingest_cancel_reason(utils::UUID session);
     future<std::optional<topology_requests_entry>> get_topology_request_entry_opt(utils::UUID id);
     future<system_keyspace::topology_requests_entries> get_topology_request_entries(std::vector<std::variant<service::topology_request, service::global_topology_request>> request_types, db_clock::time_point end_time_limit);
     future<topology_requests_entries> get_node_ops_request_entries(db_clock::time_point end_time_limit);

@@ -376,6 +376,12 @@ target_sources(scylla-main
     reader_concurrency_semaphore_group.cc
     serializer.cc
     service/direct_failure_detector/failure_detector.cc
+    ingest/bulk_ingest.cc
+    ingest/service.cc
+    ingest/journal.cc
+    ingest/source.cc
+    ingest/parquet.cc
+    ingest/parquet_nested.cc
     sstables_loader.cc
     sstables_loader_helpers.cc
     table_helper.cc

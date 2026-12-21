@@ -754,6 +754,7 @@ future<object_info> client::get_object_info(sstring object_name, seastar::abort_
             }
         }
         info.etag = rep.get_header("ETag");
+        info.size = rep.content_length;
         return make_ready_future<>();
     }, as);
     co_return info;

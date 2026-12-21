@@ -79,6 +79,12 @@ public:
     }
 };
 
+// Two versions of an object with the same name have different tags.
+struct object_version {
+    uint64_t size;
+    sstring tag;
+};
+
 class object_storage_client {
 public:
     virtual ~object_storage_client() = default;
@@ -97,7 +103,10 @@ public:
     virtual data_sink make_data_upload_sink(object_name, object_storage_attributes, std::optional<unsigned> max_parts_per_piece, abort_source* = nullptr) = 0;
     virtual data_sink make_upload_sink(object_name, object_storage_attributes, abort_source* = nullptr) = 0;
     virtual data_source make_download_source(object_name, abort_source* = nullptr) = 0;
+    // Reads a part of the object with a single request, if none fails.
+    virtual data_source make_ranged_download_source(object_name, uint64_t offset, uint64_t length, abort_source* = nullptr) = 0;
     virtual future<bool> object_exists(object_name name, abort_source* as = nullptr) = 0;
+    virtual future<object_version> get_object_version(object_name name, abort_source* as = nullptr) = 0;
     virtual future<object_storage_attributes> get_object_metadata(object_name name, abort_source* as = nullptr) = 0;
 
     virtual abstract_lister make_object_lister(std::string bucket, std::string prefix, lister::filter_type) = 0;

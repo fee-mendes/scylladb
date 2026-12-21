@@ -189,6 +189,13 @@ public:
     data_source make_download_source(object_name name, abort_source* as) override {
         return _client->make_chunked_download_source(name.str(), s3::full_range, as);
     }
+    data_source make_ranged_download_source(object_name name, uint64_t offset, uint64_t length, abort_source* as) override {
+        return _client->make_download_source(name.str(), s3::range{offset, length}, as);
+    }
+    future<object_version> get_object_version(object_name name, abort_source* as) override {
+        auto info = co_await _client->get_object_info(name.str(), as);
+        co_return object_version{info.size, std::move(info.etag)};
+    }
     future<bool> object_exists(object_name name, abort_source* as) override {
         return _client->object_exists(name.str(), as);
     }
@@ -305,6 +312,13 @@ public:
     }
     data_source make_download_source(object_name name, abort_source* as) override {
         return _client->create_download_source(name.bucket(), name.object(), as);
+    }
+    data_source make_ranged_download_source(object_name name, uint64_t offset, uint64_t length, abort_source* as) override {
+        return _client->create_ranged_download_source(name.bucket(), name.object(), offset, length, as);
+    }
+    future<object_version> get_object_version(object_name name, abort_source* as) override {
+        const auto info = co_await _client->get_object_info(name.bucket(), name.object(), as);
+        co_return object_version{info.size, to_sstring(info.generation)};
     }
     future<bool> object_exists(object_name name, abort_source* as) override {
         return _client->object_exists(name.bucket(), name.object(), as);

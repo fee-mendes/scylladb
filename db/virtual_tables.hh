@@ -36,6 +36,10 @@ namespace vector_search {
 class vector_store_client;
 }
 
+namespace ingest {
+class service;
+}
+
 namespace db {
 
 class config;
@@ -50,6 +54,7 @@ future<> initialize_virtual_tables(
     sharded<service::tablet_allocator>&,
     sharded<netw::messaging_service>&,
     sharded<vector_search::vector_store_client>&,
+    sharded<ingest::service>&,
     db::config&,
     gms::feature_service&);
 

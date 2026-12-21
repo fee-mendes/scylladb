@@ -452,6 +452,29 @@ schema_ptr alternator_import_from_s3_client_tokens() {
 // of the `system_distributed_keyspace` service (see `start()`), unless it first
 // detects that the table already exists.
 //
+schema_ptr import_rejects() {
+    static thread_local auto schema = [] {
+        auto id = generate_legacy_id(system_distributed_keyspace::NAME, system_distributed_keyspace::IMPORT_REJECTS);
+        return schema_builder(this_smp_shard_count(), system_distributed_keyspace::NAME, system_distributed_keyspace::IMPORT_REJECTS, std::make_optional(id))
+                // The task of the load, as in system.imports
+                .with_column("task_id", uuid_type, column_kind::partition_key)
+                // The file, by its place in the list of the load, from 0: see system.imports
+                .with_column("file", int32_type, column_kind::clustering_key)
+                // Where the row starts: its byte offset in a CSV or JSON file, or its number,
+                // counted from 0, in a Parquet file
+                .with_column("position", long_type, column_kind::clustering_key)
+                // The node that read the row
+                .with_column("host_id", uuid_type)
+                // Why the row was rejected. Names the column and its type, but holds no values
+                .with_column("reason", utf8_type)
+                .set_comment("Rows that loads of files rejected")
+                .set_default_time_to_live(std::chrono::days(7))
+                .with_hash_version()
+                .build();
+    }();
+    return schema;
+}
+
 // Note: this module (system distributed keyspace) may also provide schema definitions
 // and access functions for tables that are not listed here, i.e. tables which this node
 // does not ensure to exist. Such definitions exist most likely for backward compatibility
@@ -475,6 +498,7 @@ static std::vector<schema_ptr> ensured_tables() {
         alternator_export_to_s3_client_tokens(),
         alternator_import_from_s3_imports(),
         alternator_import_from_s3_client_tokens(),
+        import_rejects(),
     };
 }
 
@@ -492,6 +516,7 @@ std::vector<schema_ptr> system_distributed_keyspace::all_distributed_tables() {
         alternator_export_to_s3_client_tokens(),
         alternator_import_from_s3_imports(),
         alternator_import_from_s3_client_tokens(),
+        import_rejects(),
     };
 }
 

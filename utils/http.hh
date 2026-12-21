@@ -37,7 +37,8 @@ protected:
     future<> init_credentials();
     future<net::inet_address> get_address();
     future<shared_ptr<tls::certificate_credentials>> get_creds();
-    future<connected_socket> connect(net::inet_address address);
+    // Called with each address that a connection is made to.
+    virtual future<connected_socket> connect(net::inet_address address);
 public:
     dns_connection_factory(dns_connection_factory&&) = default;
     dns_connection_factory(std::string host, int port, bool use_https, logging::logger& logger, shared_ptr<tls::certificate_credentials> = {});

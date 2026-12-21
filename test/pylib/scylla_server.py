@@ -464,6 +464,7 @@ class ScyllaServer:
         self.config = {
             'workdir': str(self.workdir.resolve()),
             'maintenance_socket': self.maintenance_socket_path,
+            'import_directory': str(self.workdir.resolve() / "import"),
             'api_doc_dir': f"{TOP_SRC_DIR / 'api/api-doc'}/",
         } | config_options
         self.property_file = property_file

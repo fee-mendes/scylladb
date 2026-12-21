@@ -46,6 +46,7 @@ options {
 #include "cql3/statements/drop_service_level_statement.hh"
 #include "cql3/statements/detach_service_level_statement.hh"
 #include "cql3/statements/raw/truncate_statement.hh"
+#include "cql3/statements/raw/import_statement.hh"
 #include "cql3/statements/raw/update_statement.hh"
 #include "cql3/statements/raw/insert_statement.hh"
 #include "cql3/statements/raw/delete_statement.hh"
@@ -367,6 +368,7 @@ cqlStatement returns [std::unique_ptr<raw::parsed_statement> stmt]
     | st49=describeStatement           { $stmt = std::move(st49); }
     | st50=listEffectiveServiceLevelStatement { $stmt = std::move(st50); }
     | st51=alterClusterStatement       { $stmt = std::move(st51); }
+    | st52=importStatement             { $stmt = std::move(st52); }
     ;
 
 /*
@@ -1226,6 +1228,24 @@ truncateStatement returns [std::unique_ptr<raw::truncate_statement> stmt]
       ( usingTimeoutClause[attrs] )?
       {
         $stmt = std::make_unique<raw::truncate_statement>(std::move(cf), std::move(attrs));
+      }
+    ;
+
+/**
+ * IMPORT INTO <CF> FROM '<file>' [, '<file>' ...] [WITH <property> = <value> AND ...]
+ */
+importStatement returns [std::unique_ptr<raw::import_statement> stmt]
+    @init {
+        auto props = ::make_shared<raw::import_options>();
+        std::vector<sstring> sources;
+        // The lexer returns this for an empty string: see constant.
+        auto source = [] (std::string s) { return s == "\xFF" ? sstring() : sstring(s); };
+    }
+    : K_IMPORT K_INTO cf=columnFamilyName K_FROM s1=STRING_LITERAL { sources.push_back(source($s1.text)); }
+      ( ',' sn=STRING_LITERAL { sources.push_back(source($sn.text)); } )*
+      ( K_WITH properties[*props] )?
+      {
+        $stmt = std::make_unique<raw::import_statement>(std::move(cf), std::move(sources), std::move(props));
       }
     ;
 
@@ -2275,6 +2295,7 @@ basic_unreserved_keyword returns [sstring str]
         | K_LEVEL
         | K_LEVELS
         | K_PRUNE
+        | K_IMPORT
         | K_ONLY
         | K_DESCRIBE
         | K_DESC
@@ -2497,6 +2518,7 @@ K_LIKE:        L I K E;
 
 K_TIMEOUT:     T I M E O U T;
 K_PRUNE:       P R U N E;
+K_IMPORT:      I M P O R T;
 K_CONCURRENCY: C O N C U R R E N C Y;
 
 K_EXECUTE:     E X E C U T E;

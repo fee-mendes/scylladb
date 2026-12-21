@@ -583,6 +583,8 @@ private:
     bool _compaction_disabled_by_user = false;
     std::optional<std::chrono::seconds> _scrub_period;
     bool _tombstone_gc_enabled = true;
+    // Number of operations that need tombstones to be kept, see hold_tombstone_gc().
+    unsigned _tombstone_gc_holds = 0;
     utils::phased_barrier _flush_barrier;
     std::vector<view_ptr> _views;
 
@@ -1396,8 +1398,15 @@ public:
     void set_tombstone_gc_enabled(bool tombstone_gc_enabled) noexcept;
 
     bool tombstone_gc_enabled() const noexcept {
-        return _tombstone_gc_enabled;
+        return _tombstone_gc_enabled && !_tombstone_gc_holds;
     }
+
+    // Keeps all tombstones until a matching release_tombstone_gc(). For those who
+    // will add sstables with data that may be older than tombstones written in the
+    // meantime: compaction can't see that data, so it could drop the tombstones
+    // and the data would reappear. Doesn't change what set_tombstone_gc_enabled() set.
+    void hold_tombstone_gc() noexcept;
+    void release_tombstone_gc() noexcept;
 
     bool is_auto_compaction_disabled_by_user() const {
       return _compaction_disabled_by_user;

@@ -54,6 +54,18 @@ stop_iteration sstable_writer::consume(clustering_row&& cr) {
     return _impl->consume(std::move(cr));
 }
 
+stop_iteration sstable_writer::consume(const live_row_view& r) {
+    if (_impl->_cfg.validation_level >= mutation_fragment_stream_validation_level::clustering_key) {
+        const auto ck = clustering_key_prefix::from_bytes(managed_bytes(r.clustering_key));
+        _impl->_validator(mutation_fragment_v2::kind::clustering_row, position_in_partition_view::for_key(ck), {});
+    } else {
+        // The lower levels don't look at the position.
+        _impl->_validator(mutation_fragment_v2::kind::clustering_row, position_in_partition_view::before_all_clustered_rows(), {});
+    }
+    _impl->_sst.get_stats().on_row_write();
+    return _impl->consume(r);
+}
+
 stop_iteration sstable_writer::consume(range_tombstone_change&& rtc) {
     _impl->_validator(mutation_fragment_v2::kind::range_tombstone_change, rtc.position(), rtc.tombstone());
     _impl->_sst.get_stats().on_range_tombstone_write();

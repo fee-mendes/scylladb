@@ -25,6 +25,8 @@ This section describes the layouts and usage of `system.*` tables.
 - [system.dicts](#systemdicts)
 - [system.discovery](#systemdiscovery)
 - [system.group0_history](#systemgroup0_history)
+- [system.imports](#systemimports)
+- [system.ingest_jobs](#systemingest_jobs)
 - [The system.large_* tables](#the-systemlarge_-tables)
 - [system.large_cells](#systemlarge_cells)
 - [system.large_partitions](#systemlarge_partitions)
@@ -77,7 +79,7 @@ This section describes the layouts and usage of `system.*` tables.
 | **Lightweight Transactions (Paxos)** | [paxos](#systempaxos) |
 | **Compaction** | [compaction_history](#systemcompaction_history) |
 | **Repair** | [repair_history](#systemrepair_history), [repair_tasks](#systemrepair_tasks) |
-| **Diagnostic and Monitoring** | [large_partitions](#systemlarge_partitions), [large_rows](#systemlarge_rows), [large_cells](#systemlarge_cells), [clients](#systemclients), [client_routes](#systemclient_routes), [corrupt_data](#systemcorrupt_data), [custom_indexes](#systemcustom_indexes), [protocol_servers](#systemprotocol_servers), [runtime_info](#systemruntime_info) |
+| **Diagnostic and Monitoring** | [large_partitions](#systemlarge_partitions), [large_rows](#systemlarge_rows), [large_cells](#systemlarge_cells), [clients](#systemclients), [client_routes](#systemclient_routes), [corrupt_data](#systemcorrupt_data), [custom_indexes](#systemcustom_indexes), [imports](#systemimports), [ingest_jobs](#systemingest_jobs), [protocol_servers](#systemprotocol_servers), [runtime_info](#systemruntime_info) |
 | **Configuration** | [config](#systemconfig), [versions](#systemversions) |
 | **Batchlog** | [batchlog](#systembatchlog), [batchlog_v2](#systembatchlog_v2) |
 | **Truncation** | [truncated](#systemtruncated) |
@@ -724,6 +726,112 @@ CREATE TABLE system.group0_history (
 - `description`: Human-readable description of the state change
 
 **Related tables:** [raft](#systemraft), [raft_state](#systemraft_state)
+
+---
+
+## system.imports
+
+Virtual table with the loads of files that were started with `IMPORT` or `POST /storage_service/ingest`, on any node. It shows [system.ingest_jobs](#systemingest_jobs) in a readable form, and adds the progress of the loads that this node runs.
+
+Schema:
+```cql
+CREATE TABLE system.imports (
+    task_id uuid PRIMARY KEY,
+    host_id uuid,
+    keyspace_name text,
+    table_name text,
+    source text,
+    username text,
+    client_address inet,
+    state text,
+    progress double,
+    rows bigint,
+    rejected_rows bigint,
+    error text,
+    created_at timestamp,
+    started_at timestamp,
+    ended_at timestamp,
+    statistics text,
+    files frozen<list<text>>,
+    files_done int
+);
+```
+
+**Columns:**
+- `task_id`: ID of the task, which the task manager API of the node that runs the load accepts as well
+- `host_id`: The node that runs the load
+- `keyspace_name`, `table_name`: The table that is loaded
+- `source`: The paths or URLs of the request, with their wildcards and without their queries
+- `username`, `client_address`: Who requested the load. There is no user if the request came through the REST API
+- `state`: `queued`, `running`, `done`, `failed` or `cancelled`
+- `progress`: Percentage of the work that is done. Null for an unfinished load of another node
+- `rows`, `rejected_rows`: Rows read and rejected so far. Null for an unfinished load of another node
+- `error`: Why the load failed. It holds no values from the files
+- `files`: The files, in the order in which they are loaded, without the queries of URLs
+- `files_done`: How many of them are loaded
+- `created_at`, `started_at`, `ended_at`: When the load was requested, left the queue, and ended
+- `statistics`: Details about a finished load, as JSON. For several files, the totals and the details of each file in `per_file`
+
+**Related tables:** [ingest_jobs](#systemingest_jobs)
+
+---
+
+## system.ingest_jobs
+
+The journal of the loads of files, managed by group 0. It holds what a node needs to continue its loads after a crash or restart. It is read before the user tables are compacted for the first time, because a table with an unfinished load has to keep its tombstones. Records are removed 7 days after the load ended, when another load is started.
+
+Schema:
+```cql
+CREATE TABLE system.ingest_jobs (
+    id uuid,
+    loaded_last_token bigint,
+    loaded_first_token bigint,
+    host_id uuid static,
+    table_id uuid static,
+    keyspace_name text static,
+    table_name text static,
+    source text static,
+    options frozen<map<text, text>> static,
+    state text static,
+    created_at timestamp static,
+    started_at timestamp static,
+    ended_at timestamp static,
+    attempts int static,
+    session uuid static,
+    files frozen<list<text>> static,
+    file_index int static,
+    username text static,
+    client_address inet static,
+    write_timestamp bigint static,
+    deletion_time bigint static,
+    file_size bigint static,
+    file_version text static,
+    rows_read bigint static,
+    rows_rejected bigint static,
+    error text static,
+    cancel_reason text static,
+    statistics text static,
+    PRIMARY KEY (id, loaded_last_token)
+);
+```
+
+**Columns:**
+- `id`: ID of the load and of its task
+- `loaded_first_token`, `loaded_last_token`: A token range, of one tablet, whose rows are all in the table. Removed when the load ends
+- `host_id`: The node that leads the load. The topology coordinator asks it when the tablets can be released
+- `session`: The session of the tablet transitions of the last attempt, see the [ingest transition](topology-over-raft.md#tablet-ingest-transition)
+- `options`: The options of the load, after the defaults were applied
+- `attempts`: How many times in a row the load was started without completing a tablet
+- `write_timestamp`, `deletion_time`: Given to the rows of the first file and to the cells that nulls delete. The rows of the file at `file_index` get `write_timestamp + file_index`. Null until the load starts to write
+- `source`: The paths or URLs of the request, as in system.imports
+- `files`: Paths or URLs of the files, in the order in which they are loaded. The query of a URL, which may hold a secret, is removed when the load ends
+- `file_index`: The file that is loaded. `loaded_*`, `file_size` and `file_version` are about it, and are cleared when the next file starts. `rows_read` and `rows_rejected` are then those of the files before
+- `username`, `client_address`: Who requested the load. The user is empty if the request came through the REST API
+- `file_size`, `file_version`: Size and version of the file when the load started: the modification time of a local file in nanoseconds, the ETag or generation of an object, and the ETag or Last-Modified header of a URL. The load fails if they change
+- `cancel_reason`: Set by `TRUNCATE` on the unfinished loads into the table. The node that runs such a load stops it, and no load puts its tablets into a transition once it is set
+- The other columns are those of [system.imports](#systemimports)
+
+**Related tables:** [imports](#systemimports)
 
 ---
 

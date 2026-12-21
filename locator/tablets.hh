@@ -272,6 +272,7 @@ enum class tablet_transition_stage {
     end_repair,
     restore,
     restore_repair,
+    ingest,
 
     start_migration = allow_write_both_read_old,
     sc_add_nonvoter = write_both_read_old,
@@ -302,6 +303,9 @@ enum class tablet_transition_kind {
 
     // Download sstables for tablet
     restore,
+
+    // Files are being loaded into the table. The tablet stays where it is.
+    ingest,
 };
 
 tablet_transition_kind choose_rebuild_transition_kind(const gms::feature_service& features);

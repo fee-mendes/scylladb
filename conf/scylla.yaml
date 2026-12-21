@@ -32,6 +32,27 @@ num_tokens: 256
 # data_file_directories:
 #    - /var/lib/scylla/data
 
+# The directory whose files the IMPORT statement may load. Every user with the
+# MODIFY permission on a table can load any file in it that Scylla can read.
+# If not set, IMPORT is disabled.
+# import_directory: /var/lib/scylla/import
+
+# The URLs that files may be loaded from are those that start with one of these.
+# The default, remote, stands for all objects, and all http and https URLs except
+# those that lead to this machine or to the metadata service of a cloud. An entry *
+# allows these too. An empty list, [], turns such loads off.
+# For http and https this also limits the REST API and where redirects may lead.
+# Every user with the MODIFY permission on a table can load from them with the
+# IMPORT statement. Objects are read with the credentials of the node, see
+# object_storage_endpoints.
+# import_url_prefixes:
+#     - https://data.example.com/exports/
+#     - s3://bucket/prefix/
+
+# The fraction of the memory of each shard that loads of files may use. A load that
+# needs more spills or writes rows first, so the cache and memtables keep the rest.
+# import_memory_fraction: 0.1
+
 # commit log.  when running on magnetic HDD, this should be a
 # separate spindle than the data directories.
 # commitlog_directory: /var/lib/scylla/commitlog

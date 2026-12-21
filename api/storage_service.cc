@@ -61,6 +61,7 @@
 #include "cdc/generation_service.hh"
 #include "locator/abstract_replication_strategy.hh"
 #include "sstables_loader.hh"
+#include "ingest/service.hh"
 #include "db/view/view_builder.hh"
 #include "utils/rjson.hh"
 #include "utils/user_provided_param.hh"
@@ -331,6 +332,68 @@ static sstables_loader::stream_scope parse_stream_scope(const sstring& scope_str
     }
 
     throw httpd::bad_param_exception("invalid scope parameter value");
+}
+
+void set_ingest(http_context& ctx, routes& r, sharded<ingest::service>& ingest) {
+    ss::ingest.set(r, [&ctx, &ingest] (std::unique_ptr<http::request> req) -> future<json::json_return_type> {
+        ingest::ingest_options opts;
+        opts.table = validate_table(ctx.data_dict(), req->get_query_param("keyspace"), req->get_query_param("table"));
+        opts.path = req->get_query_param("source");
+        // A JSON array of names, for several files.
+        if (const auto sources = req->get_query_param("sources"); !sources.empty()) {
+            try {
+                const auto list = rjson::parse(sources);
+                if (!list.IsArray() || list.Empty()) {
+                    throw std::invalid_argument("not an array");
+                }
+                for (const auto& v : list.GetArray()) {
+                    opts.files.push_back(rjson::to_sstring(v));
+                }
+            } catch (...) {
+                throw httpd::bad_param_exception(fmt::format("sources must be a JSON array of strings: {}", std::current_exception()));
+            }
+            if (!opts.path.empty()) {
+                throw httpd::bad_param_exception("give source or sources, not both");
+            }
+            opts.path = opts.files.front();
+        } else if (opts.path.empty()) {
+            throw httpd::bad_param_exception("give source or sources");
+        }
+        opts.endpoint = req->get_query_param("endpoint");
+        const auto strategy = req->get_query_param("strategy");
+        if (strategy == "runs") {
+            opts.strategy = ingest::sort_strategy::runs;
+        } else if (!strategy.empty() && strategy != "spill") {
+            throw httpd::bad_param_exception("strategy must be runs or spill");
+        }
+        auto number = [&] (const char* name, uint64_t by_default) {
+            const auto v = req->get_query_param(name);
+            return v.empty() ? by_default : uint64_t(std::stoull(v));
+        };
+        opts.buffer_memory = number("buffer_mb", opts.buffer_memory >> 20) << 20;
+        opts.bucket_size = number("bucket_mb", opts.bucket_size >> 20) << 20;
+        opts.max_rejected_rows = number("max_rejected_rows", 0);
+        opts.spill_dir = req->get_query_param("spill_dir");
+        opts.compress_spill = number("compress_spill", 1) != 0;
+        try {
+            if (const auto f = req->get_query_param("format"); !f.empty()) {
+                opts.format = ingest::parse_format(f);
+            }
+            if (const auto d = req->get_query_param("delimiter"); !d.empty()) {
+                opts.delimiter = ingest::parse_delimiter(d);
+            }
+            if (const auto n = req->get_query_param("nulls"); !n.empty()) {
+                opts.delete_nulls = ingest::parse_delete_nulls(n);
+            }
+            co_return json::json_return_type(fmt::to_string(co_await ingest.local().start_load(std::move(opts), {.client = req->get_client_address().addr()})));
+        } catch (const std::invalid_argument& e) {
+            throw httpd::bad_param_exception(e.what());
+        }
+    });
+}
+
+void unset_ingest(http_context& ctx, routes& r) {
+    ss::ingest.unset(r);
 }
 
 void set_sstables_loader(http_context& ctx, routes& r, sharded<sstables_loader>& sst_loader) {

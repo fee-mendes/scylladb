@@ -4102,6 +4102,7 @@ bool has_size_on_leaving (locator::tablet_transition_stage stage) {
         case locator::tablet_transition_stage::rebuild_repair:                          [[fallthrough]];
         case locator::tablet_transition_stage::repair:                                  [[fallthrough]];
         case locator::tablet_transition_stage::end_repair:                              [[fallthrough]];
+        case locator::tablet_transition_stage::ingest:                                  [[fallthrough]];
         case locator::tablet_transition_stage::restore:                                 [[fallthrough]];
         case locator::tablet_transition_stage::restore_repair:
             return true;
@@ -4129,6 +4130,7 @@ bool has_size_on_pending (locator::tablet_transition_stage stage) {
         case locator::tablet_transition_stage::end_migration:                           [[fallthrough]];
         case locator::tablet_transition_stage::repair:                                  [[fallthrough]];
         case locator::tablet_transition_stage::end_repair:                              [[fallthrough]];
+        case locator::tablet_transition_stage::ingest:                                  [[fallthrough]];
         case locator::tablet_transition_stage::restore:                                 [[fallthrough]];
         case locator::tablet_transition_stage::restore_repair:
             return true;
@@ -6100,6 +6102,16 @@ void table::set_tombstone_gc_enabled(bool tombstone_gc_enabled) noexcept {
     _tombstone_gc_enabled = tombstone_gc_enabled;
     tlogger.info0("Tombstone GC was {} for {}.{}", tombstone_gc_enabled ? "enabled" : "disabled", _schema->ks_name(), _schema->cf_name());
     if (_tombstone_gc_enabled) {
+        trigger_compaction();
+    }
+}
+
+void table::hold_tombstone_gc() noexcept {
+    ++_tombstone_gc_holds;
+}
+
+void table::release_tombstone_gc() noexcept {
+    if (!--_tombstone_gc_holds && _tombstone_gc_enabled && !_dropped) {
         trigger_compaction();
     }
 }

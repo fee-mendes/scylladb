@@ -12,6 +12,7 @@ target_sources(test-lib
     tmpdir.cc
     cql_test_env.cc
     expr_test_utils.cc
+    ingest_checks.cc
     test_services.cc
     key_utils.cc
     mutation_assertions.cc

@@ -1018,6 +1018,7 @@ raft::config_member_set expected_raft_config(
         case tablet_transition_stage::rebuild_repair:
         case tablet_transition_stage::repair:
         case tablet_transition_stage::end_repair:
+        case tablet_transition_stage::ingest:
         case tablet_transition_stage::restore:
         case tablet_transition_stage::restore_repair:
             break;
@@ -1072,6 +1073,7 @@ bool hosts_raft_group(const locator::tablet_info& tinfo,
         case tablet_transition_stage::rebuild_repair:
         case tablet_transition_stage::repair:
         case tablet_transition_stage::end_repair:
+        case tablet_transition_stage::ingest:
         case tablet_transition_stage::restore:
         case tablet_transition_stage::restore_repair:
             return locator::contains(tinfo.replicas, replica);

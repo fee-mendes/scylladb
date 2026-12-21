@@ -22,6 +22,7 @@
 #include <seastar/util/file.hh>
 
 #include "sstables/sstables.hh"
+#include "sstables/sstable_writer.hh"
 #include "compaction/compaction_manager.hh"
 #include "sstables/compressor.hh"
 #include "mutation/counters.hh"
@@ -6160,4 +6161,136 @@ SEASTAR_TEST_CASE(test_write_column_order) {
         }
     }
   });
+}
+
+// consume(const live_row_view&) must write the same files as consume(clustering_row&&).
+static void test_live_row_view(test_env& env, sstable_version_types version, schema_ptr s, size_t partitions, size_t rows, size_t max_text, bool deleted_cells) {
+    using cell = sstables::live_row_view::cell;
+    auto& rnd = tests::random::gen();
+    auto random_value = [&] (const data_type& type, size_t max_size) -> bytes {
+        if (type == int32_type) {
+            return int32_type->decompose(tests::random::get_int<int32_t>());
+        }
+        if (type == long_type) {
+            return long_type->decompose(tests::random::get_int<int64_t>());
+        }
+        return tests::random::get_bytes(std::uniform_int_distribution<size_t>(0, max_size)(rnd));
+    };
+
+    const api::timestamp_type ts = 1700000000000000;
+    encoding_stats enc;
+    enc.min_timestamp = ts - 5;
+    const auto deletion_time = gc_clock::time_point(gc_clock::duration(1700000000));
+    enc.min_local_deletion_time = deletion_time - gc_clock::duration(200);
+    auto cfg = env.manager().configure_writer("test");
+    cfg.promoted_index_block_size = 1024;
+
+    auto a = env.make_sstable(s, version);
+    auto b = env.make_sstable(s, version);
+    auto wa = a->get_writer(*s, partitions, cfg, enc);
+    auto wb = b->get_writer(*s, partitions, cfg, enc);
+
+    for (const auto& dk : tests::generate_partition_keys(partitions, s)) {
+        wa.consume_new_partition(dk);
+        wb.consume_new_partition(dk);
+        std::set<clustering_key, clustering_key::less_compare> keys{clustering_key::less_compare(*s)};
+        const size_t n = s->clustering_key_size() ? rows : 1;
+        for (size_t i = 0; i < n; ++i) {
+            std::vector<bytes> components;
+            for (const auto& c : s->clustering_key_columns()) {
+                components.push_back(random_value(c.type->is_reversed() ? c.type->underlying_type() : c.type, 40));
+            }
+            keys.insert(clustering_key::from_exploded(*s, components));
+        }
+        size_t i = 0;
+        for (const auto& ck : keys) {
+            std::vector<bytes> values;
+            std::vector<cell> views;
+            row cells;
+            for (const auto& c : s->regular_columns()) {
+                values.push_back(random_value(c.type, max_text));
+            }
+            for (const auto& c : s->regular_columns()) {
+                if (tests::random::get_int(3) == 0) {
+                    views.push_back({});
+                } else if (deleted_cells && tests::random::get_int(2) == 0) {
+                    views.push_back({cell::state::deleted, {}});
+                    cells.append_cell(c.id, atomic_cell::make_dead(ts, deletion_time));
+                } else {
+                    views.push_back({cell::state::live, values[c.id]});
+                    cells.append_cell(c.id, atomic_cell::make_live(*c.type, ts, values[c.id]));
+                }
+            }
+            const auto key = to_bytes(ck.representation());
+            wa.consume(clustering_row(ck, row_tombstone(), row_marker(ts), std::move(cells)));
+            if (partitions > 2 && i++ % 7 == 3) {
+                // The two kinds of row may be mixed.
+                row again;
+                for (const auto& c : s->regular_columns()) {
+                    if (views[c.id].is == cell::state::live) {
+                        again.append_cell(c.id, atomic_cell::make_live(*c.type, ts, views[c.id].value));
+                    } else if (views[c.id].is == cell::state::deleted) {
+                        again.append_cell(c.id, atomic_cell::make_dead(ts, deletion_time));
+                    }
+                }
+                wb.consume(clustering_row(ck, row_tombstone(), row_marker(ts), std::move(again)));
+            } else {
+                wb.consume(sstables::live_row_view{key, ts, deletion_time, views});
+            }
+        }
+        wa.consume_end_of_partition();
+        wb.consume_end_of_partition();
+    }
+    wa.consume_end_of_stream();
+    wb.consume_end_of_stream();
+
+    for (auto type : {component_type::Data, component_type::Index, component_type::Partitions, component_type::Rows,
+            component_type::Summary, component_type::Filter, component_type::Statistics, component_type::Digest}) {
+        if (!a->has_component(type)) {
+            BOOST_REQUIRE(!b->has_component(type));
+            continue;
+        }
+        const auto fa = test(a).filename(type).native(), fb = test(b).filename(type).native();
+        // Rows.db is empty if no partition is large enough to need a row index.
+        BOOST_REQUIRE(type == component_type::Rows || file_size(fa).get() > 0);
+        if (!tests::compare_files(fa, fb).get()) {
+            BOOST_FAIL(seastar::format("version {}: {} and {} differ", version, fa, fb));
+        }
+    }
+}
+
+SEASTAR_TEST_CASE(test_write_live_row_view) {
+    return test_env::do_with_async([] (test_env& env) {
+        auto builder = [] {
+            return schema_builder(this_smp_shard_count(), "ks", "cf")
+                .with_column("pk", utf8_type, column_kind::partition_key)
+                .with_column("v1", int32_type)
+                .with_column("v2", utf8_type)
+                .with_column("v3", long_type)
+                .with_column("v4", bytes_type);
+        };
+        auto two_keys = builder()
+                .with_column("ck1", reversed_type_impl::get_instance(bytes_type), column_kind::clustering_key)
+                .with_column("ck2", long_type, column_kind::clustering_key)
+                .build();
+        auto no_key = builder().build();
+        // More than 63 regular columns use another encoding of the missing ones, and
+        // more than 32 clustering columns use several blocks.
+        auto wide_builder = builder();
+        for (int i = 0; i < 40; ++i) {
+            wide_builder.with_column(to_bytes(seastar::format("c{:02}", i)), i % 2 ? int32_type : bytes_type, column_kind::clustering_key);
+        }
+        for (int i = 0; i < 80; ++i) {
+            wide_builder.with_column(to_bytes(seastar::format("w{:02}", i)), i % 2 ? int32_type : bytes_type);
+        }
+        auto wide = wide_builder.build();
+        for (auto version : writable_sstable_versions) {
+            for (bool deleted_cells : {false, true}) {
+                test_live_row_view(env, version, two_keys, 10, 300, 40, deleted_cells);
+                test_live_row_view(env, version, two_keys, 1, 20, 100000, deleted_cells);
+                test_live_row_view(env, version, no_key, 200, 1, 40, deleted_cells);
+                test_live_row_view(env, version, wide, 5, 30, 20, deleted_cells);
+            }
+        }
+    });
 }

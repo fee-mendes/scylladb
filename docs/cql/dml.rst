@@ -14,6 +14,7 @@ sections common to data updating statements.
    dml/update
    dml/delete
    dml/batch
+   dml/import
 
 .. _update-parameters:
 
