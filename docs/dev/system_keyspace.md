@@ -25,6 +25,7 @@ This section describes the layouts and usage of `system.*` tables.
 - [system.dicts](#systemdicts)
 - [system.discovery](#systemdiscovery)
 - [system.group0_history](#systemgroup0_history)
+- [system.imports](#systemimports)
 - [system.ingest_jobs](#systemingest_jobs)
 - [The system.large_* tables](#the-systemlarge_-tables)
 - [system.large_cells](#systemlarge_cells)
@@ -78,7 +79,7 @@ This section describes the layouts and usage of `system.*` tables.
 | **Lightweight Transactions (Paxos)** | [paxos](#systempaxos) |
 | **Compaction** | [compaction_history](#systemcompaction_history) |
 | **Repair** | [repair_history](#systemrepair_history), [repair_tasks](#systemrepair_tasks) |
-| **Diagnostic and Monitoring** | [large_partitions](#systemlarge_partitions), [large_rows](#systemlarge_rows), [large_cells](#systemlarge_cells), [clients](#systemclients), [client_routes](#systemclient_routes), [corrupt_data](#systemcorrupt_data), [custom_indexes](#systemcustom_indexes), [ingest_jobs](#systemingest_jobs), [protocol_servers](#systemprotocol_servers), [runtime_info](#systemruntime_info) |
+| **Diagnostic and Monitoring** | [large_partitions](#systemlarge_partitions), [large_rows](#systemlarge_rows), [large_cells](#systemlarge_cells), [clients](#systemclients), [client_routes](#systemclient_routes), [corrupt_data](#systemcorrupt_data), [custom_indexes](#systemcustom_indexes), [imports](#systemimports), [ingest_jobs](#systemingest_jobs), [protocol_servers](#systemprotocol_servers), [runtime_info](#systemruntime_info) |
 | **Configuration** | [config](#systemconfig), [versions](#systemversions) |
 | **Batchlog** | [batchlog](#systembatchlog), [batchlog_v2](#systembatchlog_v2) |
 | **Truncation** | [truncated](#systemtruncated) |
@@ -728,6 +729,53 @@ CREATE TABLE system.group0_history (
 
 ---
 
+## system.imports
+
+Virtual table with the loads of files that were started with `IMPORT`, on any node. It shows [system.ingest_jobs](#systemingest_jobs) in a readable form, and adds the progress of the loads that this node runs.
+
+Schema:
+```cql
+CREATE TABLE system.imports (
+    task_id uuid PRIMARY KEY,
+    host_id uuid,
+    keyspace_name text,
+    table_name text,
+    source text,
+    username text,
+    client_address inet,
+    state text,
+    progress double,
+    rows bigint,
+    rejected_rows bigint,
+    error text,
+    created_at timestamp,
+    started_at timestamp,
+    ended_at timestamp,
+    statistics text,
+    files frozen<list<text>>,
+    files_done int
+);
+```
+
+**Columns:**
+- `task_id`: ID of the task, which the task manager API of the node that runs the load accepts as well
+- `host_id`: The node that runs the load
+- `keyspace_name`, `table_name`: The table that is loaded
+- `source`: The paths of the statement, with their wildcards
+- `username`, `client_address`: Who requested the load
+- `state`: `queued`, `running`, `done`, `failed` or `cancelled`
+- `progress`: Percentage of the work that is done. Null for an unfinished load of another node
+- `rows`, `rejected_rows`: Rows read and rejected so far. Null for an unfinished load of another node
+- `error`: Why the load failed. It holds no values from the files
+- `files`: The files, in the order in which they are loaded
+- `files_done`: How many of them are loaded
+- `created_at`, `started_at`, `ended_at`: When the load was requested, left the queue, and ended
+- `statistics`: Details about a finished load, as JSON. For several files, the totals and the details of each file in `per_file`
+
+**Related tables:** [ingest_jobs](#systemingest_jobs)
+
+---
+
 ## system.ingest_jobs
 
 The journal of the loads of files, managed by group 0. It holds what a node needs to continue its loads after a crash or restart. It is read before the user tables are compacted for the first time, because a table with an unfinished load has to keep its tombstones. Records are removed 7 days after the load ended, when another load is started.
@@ -775,12 +823,15 @@ CREATE TABLE system.ingest_jobs (
 - `options`: The options of the load, after the defaults were applied
 - `attempts`: How many times in a row the load was started without completing a tablet
 - `write_timestamp`, `deletion_time`: Given to the rows of the first file and to the cells that nulls delete. The rows of the file at `file_index` get `write_timestamp + file_index`. Null until the load starts to write
-- `source`: The paths of the statement
+- `source`: The paths of the statement, as in system.imports
 - `files`: Full paths of the files, in the order in which they are loaded
 - `file_index`: The file that is loaded. `loaded_*`, `file_size` and `file_version` are about it, and are cleared when the next file starts. `rows_read` and `rows_rejected` are then those of the files before
 - `username`, `client_address`: Who requested the load
 - `file_size`, `file_version`: Size and version of the file when the load started: the version is the modification time in nanoseconds. The load fails if they change
 - `cancel_reason`: Set by `TRUNCATE` on the unfinished loads into the table. The node that runs such a load stops it, and no load puts its tablets into a transition once it is set
+- The other columns are those of [system.imports](#systemimports)
+
+**Related tables:** [imports](#systemimports)
 
 ---
 

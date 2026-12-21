@@ -52,6 +52,7 @@
 #include "auth/cache.hh"
 #include "auth/common.hh"
 #include "db/config.hh"
+#include "ingest/service.hh"
 #include "db/batchlog_manager.hh"
 #include "db/cluster_config_db_config_bridge.hh"
 #include "compaction/cluster_config_listener.hh"
@@ -213,6 +214,8 @@ private:
     sharded<service::direct_fd_pinger> _fd_pinger;
     sharded<cdc::cdc_service> _cdc;
     sharded<vector_search::vector_store_client> _vector_store_client;
+    // Not started: the tests of it need a whole node.
+    sharded<ingest::service> _ingest_service;
     db::config* _db_config;
 
     service::raft_group0_client* _group0_client;
@@ -1113,7 +1116,7 @@ private:
                 _mnotifier.local().unregister_listener(&_ss.local()).get();
             });
 
-            db::initialize_virtual_tables(_db, _ss, _gossiper, _group0_registry, _sys_ks, _tablet_allocator, _ms, _vector_store_client, *cfg, _feature_service.local()).get();
+            db::initialize_virtual_tables(_db, _ss, _gossiper, _group0_registry, _sys_ks, _tablet_allocator, _ms, _vector_store_client, _ingest_service, *cfg, _feature_service.local()).get();
 
             _qp.invoke_on_all([this, &group0_client] (cql3::query_processor& qp) {
                 qp.start_remote(_mm.local(), _mapreduce_service.local(), _ss.local(), group0_client, 
