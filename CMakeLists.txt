@@ -370,7 +370,9 @@ target_sources(scylla-main
     service/direct_failure_detector/failure_detector.cc
     ingest/convert.cc
     ingest/ingest_job.cc
+    ingest/journal.cc
     ingest/rows.cc
+    ingest/service.cc
     ingest/worker.cc
     sstables_loader.cc
     sstables_loader_helpers.cc

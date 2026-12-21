@@ -32,6 +32,14 @@ num_tokens: 256
 # data_file_directories:
 #    - /var/lib/scylla/data
 
+# The directory whose files the IMPORT statement may load. Every user with the
+# MODIFY permission on a table can load any file in it that Scylla can read.
+# If not set, IMPORT is disabled.
+# import_directory: /var/lib/scylla/import
+
+# The fraction of the memory of each shard that IMPORT may use, from 0.01 to 0.5.
+# import_memory_fraction: 0.1
+
 # commit log.  when running on magnetic HDD, this should be a
 # separate spindle than the data directories.
 # commitlog_directory: /var/lib/scylla/commitlog

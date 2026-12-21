@@ -831,6 +831,10 @@ db::config::config(std::shared_ptr<db::extensions> exts)
         "The directory where the schema commit log is stored. This is a special commitlog instance used for schema and system tables. For optimal write performance, it is recommended the commit log be on a separate disk partition (ideally, a separate physical device) from the data file directories.")
     , data_file_directories(this, "data_file_directories", "datadir", value_status::Used, { },
         "The directory location where table data (SSTables) is stored.")
+    , import_directory(this, "import_directory", value_status::Used, "",
+        "The directory whose files the IMPORT statement may load. Every user with the MODIFY permission on a table can load any file in it that Scylla can read. If not set, IMPORT is disabled.")
+    , import_memory_fraction(this, "import_memory_fraction", value_status::Used, 0.1,
+        "The fraction of the memory of each shard that loads of files (IMPORT) may use, from 0.01 to 0.5. A load that needs more spills rows to a temporary file in the data directory, so the cache and memtables keep the rest.")
     , data_file_capacity(this, "data_file_capacity", liveness::LiveUpdate, value_status::Used, 0,
         "Total capacity in bytes for storing data files. Used by tablet load balancer to compute storage utilization."
         " If not set, will use file system's capacity.")
