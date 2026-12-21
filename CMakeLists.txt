@@ -369,6 +369,7 @@ target_sources(scylla-main
     serializer.cc
     service/direct_failure_detector/failure_detector.cc
     ingest/convert.cc
+    ingest/ingest_job.cc
     ingest/rows.cc
     sstables_loader.cc
     sstables_loader_helpers.cc
