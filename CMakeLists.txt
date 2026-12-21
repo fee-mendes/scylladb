@@ -368,6 +368,7 @@ target_sources(scylla-main
     reader_concurrency_semaphore_group.cc
     serializer.cc
     service/direct_failure_detector/failure_detector.cc
+    ingest/convert.cc
     sstables_loader.cc
     sstables_loader_helpers.cc
     table_helper.cc
