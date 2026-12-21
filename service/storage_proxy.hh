@@ -193,6 +193,7 @@ class cas_request;
 
 class storage_proxy : public seastar::async_sharded_service<storage_proxy>, public peering_sharded_service<storage_proxy>, public service::endpoint_lifecycle_subscriber  {
 public:
+    using truncate_listener = std::function<future<>(table_id)>;
     enum class error : uint8_t {
         NONE,
         TIMEOUT,
@@ -217,6 +218,7 @@ public:
         scheduling_group hints_sched_group;
     };
 private:
+    truncate_listener _truncate_listener;
 
     using response_id_type = uint64_t;
     struct unique_response_handler {
@@ -566,6 +568,12 @@ public:
 
     const locator::shared_token_metadata& shared_token_metadata() const {
         return _shared_token_metadata;
+    }
+
+    // Runs on the node of a TRUNCATE, before it, with the id of the table. The loads
+    // of files into the table use it to stop.
+    void set_truncate_listener(truncate_listener l) {
+        _truncate_listener = std::move(l);
     }
 
     void set_cdc_service(cdc::cdc_service* cdc) {
