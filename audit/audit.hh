@@ -159,6 +159,7 @@ public:
     bool should_log_login(const sstring& username) const;
     future<> log(const audit_info& audit_info, const service::client_state& client_state, std::optional<db::consistency_level> cl, bool error);
     future<> log_login(const sstring& username, socket_address client_ip, bool error) noexcept;
+    future<> log_event(const audit_info& audit_info, const sstring& username, socket_address client_ip, bool error);
 
     void on_role_created(const sstring& role);
     void on_role_dropped(const sstring& role);
@@ -169,6 +170,10 @@ public:
 
 future<> inspect(const audit_info_alternator& audit_info, const service::client_state& client_state, bool error);
 future<> inspect(shared_ptr<cql3::cql_statement> statement, const service::query_state& query_state, const cql3::query_options& options, bool error);
+
+// For what is not a statement, or happens after it. An empty user name stands for
+// requests that have no user. `audit_info` must live until the future resolves.
+future<> inspect_event(const audit_info& audit_info, const sstring& username, socket_address client_ip, bool error);
 
 future<> inspect_login(const sstring& username, socket_address client_ip, bool error);
 

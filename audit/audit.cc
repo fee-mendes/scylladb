@@ -532,6 +532,19 @@ future<> audit::log_login(const sstring& username, socket_address client_ip, boo
     });
 }
 
+future<> audit::log_event(const audit_info& audit_info, const sstring& username, socket_address client_ip, bool error) {
+    const sstring name = username.empty() ? sstring("undefined") : username;
+    const socket_address node_ip = _token_metadata.get()->get_topology().my_address().addr();
+    co_await log_with_sinks(sinks_for(audit_info, username), audit_info, node_ip, client_ip, std::nullopt, name, error);
+}
+
+future<> inspect_event(const audit_info& audit_info, const sstring& username, socket_address client_ip, bool error) {
+    if (!audit::audit_instance().local_is_initialized()) {
+        return make_ready_future<>();
+    }
+    return audit::local_audit_instance().log_event(audit_info, username, client_ip, error);
+}
+
 future<> inspect_login(const sstring& username, socket_address client_ip, bool error) {
     if (!audit::audit_instance().local_is_initialized() || !audit::local_audit_instance().should_log_login(username)) {
         return make_ready_future<>();
