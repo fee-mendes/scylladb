@@ -9,10 +9,13 @@
 #include "ingest/ingest_job.hh"
 
 #include <algorithm>
+#include <limits>
 #include <ranges>
 
 #include <lz4.h>
 
+#include <seastar/core/align.hh>
+#include <seastar/core/aligned_buffer.hh>
 #include <seastar/core/coroutine.hh>
 #include <seastar/core/loop.hh>
 #include <seastar/core/seastar.hh>
@@ -22,10 +25,13 @@
 #include <seastar/coroutine/parallel_for_each.hh>
 #include <seastar/coroutine/switch_to.hh>
 
+#include "cql3/query_processor.hh"
 #include "db/config.hh"
+#include "db/system_distributed_keyspace.hh"
 #include "dht/i_partitioner.hh"
 #include "encoding_stats.hh"
 #include "idl/ingest.dist.hh"
+#include "keys/keys.hh"
 #include "locator/abstract_replication_strategy.hh"
 #include "locator/token_metadata.hh"
 #include "message/messaging_service.hh"
@@ -37,6 +43,7 @@
 #include "streaming/stream_blob.hh"
 #include "utils/error_injection.hh"
 #include "utils/log.hh"
+#include "utils/murmur_hash.hh"
 
 namespace ingest {
 
@@ -49,6 +56,18 @@ static constexpr unsigned build_fibers = 2;
 static constexpr size_t spill_io_size = 256 << 10;
 static constexpr unsigned spill_writes = 8;
 static constexpr unsigned spill_reads = 16;
+
+// The file is read in pieces of this size, and a bit more to complete the last row. A row
+// that doesn't fit in a chunk can't be loaded, wherever it is, see add_csv_row().
+static constexpr size_t split_size = 8 << 20;
+static constexpr size_t split_tail = chunk_size;
+static constexpr size_t split_buffer_size = split_size + split_tail + 4 * disk_alignment;
+static constexpr size_t io_size = 1 << 20;
+static constexpr size_t index_step = 64 << 10;
+static constexpr unsigned max_parse_fibers = 3;
+static constexpr unsigned max_send_slots = 64;
+// Per shard, between two pieces. The others are counted, not recorded.
+static constexpr size_t max_recorded_rejects = 100000;
 
 thread_local std::unordered_map<::service::session_id, ingest_job*> ingest_job::_running;
 
@@ -68,18 +87,24 @@ std::vector<chunk> ingest_job::bucket::take_chunks() {
     return std::exchange(chunks, {});
 }
 
-ingest_job::ingest_job(sharded<replica::database>& db, sharded<netw::messaging_service>& ms, scheduling_group sg, ingest_plan plan)
+ingest_job::ingest_job(sharded<replica::database>& db, sharded<netw::messaging_service>& ms, cql3::query_processor& qp, scheduling_group sg, ingest_plan plan)
     : _db(db)
     , _ms(ms.local())
+    , _qp(qp)
     , _sg(sg)
     , _plan(std::move(plan))
     , _session(_plan.session)
     , _budget(memory_budget::local())
+    , _scanner(char(_plan.delimiter))
     , _build_slots(build_fibers)
 {}
 
 ingest_job::~ingest_job() {
     _budget.unreserve(_reserved_bytes);
+}
+
+uint64_t ingest_job::splits() const {
+    return (_plan.file_size - _plan.data_start + split_size - 1) / split_size;
 }
 
 void ingest_job::check_abort() const {
@@ -172,11 +197,16 @@ future<> ingest_job::prepare() {
     // rows is known. If they are more than the budget, the job runs anyway, as it
     // would wait for good otherwise.
     // For the writers of sstables, and the writes to the spill file
-    const size_t reserve = build_fibers * ((1 << 20) + spill_writes * spill_io_size);
+    size_t reserve = build_fibers * ((1 << 20) + spill_writes * spill_io_size);
+    if (_plan.leader == _me.host) {
+        _file = co_await open_file_dma(_plan.path, open_flags::ro);
+        prepare_to_parse();
+        reserve += _parse_fibers * split_buffer_size + (_destinations.size() + _send_slots.available_units() + 2) * chunk_size;
+    }
     _reserved = _budget.reserve(reserve);
     _reserved_bytes = reserve;
-    ilog.debug("load {}: shard has {} bytes for loads, {} reserved, {} buckets per tablet", _plan.session, _budget.total(), reserve,
-            _plan.buckets_per_tablet);
+    ilog.debug("load {}: shard has {} bytes for loads, {} reserved, {} parse fibers, {} buckets per tablet", _plan.session, _budget.total(), reserve,
+            _parse_fibers, _plan.buckets_per_tablet);
     if (!_buckets.empty()) {
         const auto name = seastar::format("{}/ingest-{}-{}.tmp", _db.local().get_config().data_file_directories()[0], _session, this_shard_id());
         _spill = co_await open_file_dma(name, open_flags::rw | open_flags::create | open_flags::truncate);
@@ -193,6 +223,438 @@ unsigned ingest_job::bucket_of(uint64_t token) const {
     const auto& t = _tablets[id];
     const auto part = uint64_t((static_cast<unsigned __int128>(token - t.first) * t.scale) >> 64);
     return id * _plan.buckets_per_tablet + std::min<uint64_t>(part, _plan.buckets_per_tablet - 1);
+}
+
+// Parser side
+
+void ingest_job::prepare_to_parse() {
+    auto target = [&] (const column_definition& c) {
+        const auto type = c.type->is_reversed() ? c.type->underlying_type() : c.type;
+        const auto it = std::ranges::find(_plan.header, c.name_as_text());
+        return column_target{type->get_kind(), type, c.type->is_reversed(), it == _plan.header.end() ? -1 : int(it - _plan.header.begin()), &c};
+    };
+    _pk = _schema->partition_key_columns() | std::views::transform(target) | std::ranges::to<std::vector>();
+    _ck = _schema->clustering_key_columns() | std::views::transform(target) | std::ranges::to<std::vector>();
+    _regular = _schema->regular_columns() | std::views::transform(target) | std::ranges::to<std::vector>();
+
+    _parse_fibers = std::clamp<size_t>(_budget.total() / 4 / split_buffer_size, 1, max_parse_fibers);
+    _send_slots.signal(std::clamp<size_t>(_budget.total() / 16 / chunk_size, 4, max_send_slots));
+    _open.resize(_destinations.size());
+    _nested.resize(_plan.header.size());
+    if (this_shard_id() == 0) {
+        _split_states.resize(splits() + 1);
+        _split_states[0].set_value(false);
+    }
+}
+
+void ingest_job::report_to(load_progress& progress) {
+    _progress = &progress;
+    progress.splits = splits();
+}
+
+future<std::optional<uint64_t>> ingest_job::claim_split(bool finished) {
+    check_abort();
+    // Before they are counted, so that a load which fails for them has them recorded.
+    co_await flush_rejects();
+    const uint64_t rows = _stats.rows - std::exchange(_reported_rows, _stats.rows);
+    const uint64_t rejected = _stats.rejected - std::exchange(_reported_rejected, _stats.rejected);
+    co_return co_await container().invoke_on(0, [finished, rows, rejected] (ingest_job& j) {
+        auto& p = *j._progress;
+        p.splits_done += finished;
+        p.rows += rows;
+        p.rejected += rejected;
+        // max_rejected_rows is what the files before left.
+        if (p.rejected - p.rejected_before > j._plan.max_rejected_rows) {
+            throw std::runtime_error(seastar::format("{} rows were rejected, more than max_rejected_rows allows", p.rejected));
+        }
+        return j._next_split < j.splits() ? std::optional(j._next_split++) : std::nullopt;
+    });
+}
+
+// Whether a split starts inside quotes depends on the number of quotes in all
+// splits before it. They are claimed in order and report their effect as soon
+// as they are read, so the wait is short.
+future<bool> ingest_job::resolve_state(uint64_t split, bool odd_quotes) {
+    return container().invoke_on(0, [split, odd_quotes] (ingest_job& j) -> future<bool> {
+        const bool start = co_await j._split_states[split].get_shared_future();
+        if (!j._split_states[split + 1].available()) {
+            j._split_states[split + 1].set_value(start != odd_quotes);
+        }
+        co_return start;
+    });
+}
+
+// Wakes up those that wait for a split that will never report.
+void ingest_job::fail_splits(std::exception_ptr ex) {
+    _next_split = splits();
+    for (auto& s : _split_states) {
+        if (!s.available()) {
+            s.set_exception(ex);
+        }
+    }
+}
+
+future<> ingest_job::parse() {
+    co_await coroutine::switch_to(_sg);
+    auto parsed = co_await coroutine::as_future(parallel_for_each(std::views::iota(0u, _parse_fibers), [this] (unsigned) {
+        return split_fiber();
+    }));
+    if (!parsed.failed()) {
+        for (unsigned d = 0; d < _open.size(); ++d) {
+            // It has no rows if the first one was rejected.
+            if (_open[d].size() && chunk_used(_open[d]) > chunk_header) {
+                _outbox.emplace_back(d, std::move(_open[d]));
+            }
+        }
+        parsed = co_await coroutine::as_future(flush_outbox());
+    }
+    co_await _sends.close();
+    co_await std::move(parsed);
+    if (_send_error) {
+        std::rethrow_exception(_send_error);
+    }
+}
+
+future<> ingest_job::split_fiber() {
+    std::exception_ptr ex;
+    try {
+        auto buf = allocate_aligned_buffer<char>(split_buffer_size, disk_alignment);
+        std::optional<uint64_t> split;
+        while ((split = co_await claim_split(split.has_value()))) {
+            co_await parse_split(*split, buf.get());
+        }
+    } catch (...) {
+        ex = std::current_exception();
+    }
+    if (ex) {
+        // The rows before the one that failed the load.
+        auto flushed = co_await coroutine::as_future(flush_rejects());
+        flushed.ignore_ready_future();
+        co_await container().invoke_on(0, [ex] (ingest_job& j) { j.fail_splits(ex); });
+        std::rethrow_exception(ex);
+    }
+}
+
+// pos must be aligned. `to` has room for len, rounded up to the alignment.
+future<> ingest_job::read_range(char* to, uint64_t pos, size_t len) {
+    co_await coroutine::parallel_for_each(std::views::iota(size_t(0), (len + io_size - 1) / io_size), [&] (size_t i) -> future<> {
+        const size_t from = i * io_size;
+        const size_t wanted = std::min(io_size, len - from);
+        for (size_t done = 0; done < wanted;) {
+            const size_t got = co_await _file.dma_read(pos + from + done, to + from + done, align_up(wanted, disk_alignment) - done);
+            if (!got) {
+                throw std::runtime_error("the file shrank during the load");
+            }
+            done += got;
+        }
+    });
+}
+
+// A row belongs to the split that holds the newline before it.
+future<> ingest_job::parse_split(uint64_t split, char* buf) {
+    const uint64_t start = _plan.data_start + split * split_size;
+    const size_t own = std::min<uint64_t>(split_size, _plan.file_size - start);
+    const uint64_t pos = align_down(start, uint64_t(disk_alignment));
+    const size_t len = std::min<uint64_t>(own + split_tail, _plan.file_size - start);
+    co_await read_range(buf, pos, len + (start - pos));
+
+    const char* const data = buf + (start - pos);
+    bool in_quotes = co_await resolve_state(split, _scanner.odd_quotes(data, own));
+
+    static thread_local std::vector<uint32_t> index(index_step);
+    std::vector<std::pair<uint32_t, uint32_t>> fields;
+    fields.reserve(_plan.header.size() + 1);
+    bool skipping = split > 0;
+    uint32_t field_start = 0;
+    uint32_t row_start = 0;
+    bool done = false;
+
+    // Returns true once all rows of the split are done.
+    auto consume = [&] (size_t from, size_t n) {
+        const size_t count = _scanner.index(data + from, n, from, in_quotes, index.data());
+        for (size_t k = 0; k < count; ++k) {
+            const uint32_t at = index[k];
+            const bool newline = data[at] == '\n';
+            if (skipping) {
+                if (!newline) {
+                    continue;
+                }
+                skipping = false;
+            } else {
+                if (fields.size() <= _plan.header.size()) {
+                    fields.emplace_back(field_start, at);
+                }
+                field_start = at + 1;
+                if (!newline) {
+                    continue;
+                }
+                _row_position = start + row_start;
+                add_csv_row(data, fields);
+                fields.clear();
+            }
+            field_start = row_start = at + 1;
+            if (row_start > own) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    for (size_t off = 0; off < len && !done; off += index_step) {
+        done = consume(off, std::min(index_step, len - off));
+        co_await flush_outbox();
+        co_await coroutine::maybe_yield();
+    }
+    if (done || skipping) {
+        co_return;
+    }
+    if (start + len < _plan.file_size) {
+        // The last row is longer than the tail that was read with the split.
+        throw std::runtime_error(seastar::format("the row at byte {} is longer than {} bytes", start + row_start, split_tail));
+    }
+    // The last row of the file may lack its newline.
+    if (row_start < len) {
+        fields.emplace_back(field_start, len);
+        _row_position = start + row_start;
+        add_csv_row(data, fields);
+        co_await flush_outbox();
+    }
+}
+
+// The reasons name columns and types but never hold values: anyone who may read
+// system.imports or system_distributed.import_rejects would see them.
+void ingest_job::reject(sstring reason) {
+    if (_stats.rejected >= _plan.max_rejected_rows) {
+        throw std::runtime_error(seastar::format("the row at byte {} was rejected on node {}: {}", _row_position, _me.host, reason));
+    }
+    ++_stats.rejected;
+    if (_rejects.size() < max_recorded_rejects) {
+        _rejects.push_back({int64_t(_row_position), std::move(reason)});
+    }
+}
+
+future<> ingest_job::flush_rejects() {
+    static const sstring insert = seastar::format("INSERT INTO {}.{} (task_id, file, position, host_id, reason) VALUES (?, ?, ?, ?, ?)",
+            db::system_distributed_keyspace::NAME, db::system_distributed_keyspace::IMPORT_REJECTS);
+    const auto rejects = std::exchange(_rejects, {});
+    co_await max_concurrent_for_each(rejects, 16, [this] (const rejected_row& r) {
+        return _qp.execute_internal(insert, db::consistency_level::ONE, {_plan.task, int32_t(_plan.file_index), r.position, _me.host.uuid(), r.reason},
+                cql3::query_processor::cache_internal::yes).discard_result();
+    });
+}
+
+// Buffers a row for the shard that builds the sstable.
+void ingest_job::add_csv_row(const char* data, field_span fields) {
+    size_t text = fields.back().second - fields.front().first;
+    if (fields.size() != _plan.header.size()) {
+        if (fields.size() == 1 && text <= 1) {
+            return; // empty line
+        }
+        reject(seastar::format("{} fields instead of {}", fields.size(), _plan.header.size()));
+        return;
+    }
+
+    static thread_local std::string unquoted;
+    // Returns the text of a field, or nullopt for null: an empty field without quotes.
+    auto text_of = [&] (int field) -> std::optional<std::string_view> {
+        std::string_view s(data + fields[field].first, fields[field].second - fields[field].first);
+        if (size_t(field) + 1 == fields.size() && s.ends_with('\r')) {
+            s.remove_suffix(1);
+        }
+        if (s.empty()) {
+            return std::nullopt;
+        }
+        if (s.size() < 2 || s.front() != '"' || s.back() != '"') {
+            return s;
+        }
+        s = s.substr(1, s.size() - 2);
+        if (!s.contains('"')) {
+            return s;
+        }
+        unquoted.clear();
+        for (size_t i = 0; i < s.size(); ++i) {
+            unquoted.push_back(s[i]);
+            if (s[i] == '"' && i + 1 < s.size() && s[i + 1] == '"') {
+                ++i;
+            }
+        }
+        return unquoted;
+    };
+
+    if (text > chunk_size) {
+        reject(seastar::format("it takes {} bytes, more than {}", text, chunk_size));
+        return;
+    }
+    for (const auto* columns : {&_pk, &_ck, &_regular}) {
+        for (const auto& c : *columns) {
+            if (c.field < 0 || !is_nested(*c.type)) {
+                continue;
+            }
+            if (const auto s = text_of(c.field)) {
+                auto value = convert_nested(*c.type, *s);
+                if (!value) {
+                    reject(seastar::format("not a valid {} for column {}", c.type->cql3_type_name(), c.def->name_as_text()));
+                    return;
+                }
+                text += value->size();
+                _nested[c.field] = std::move(*value);
+            }
+        }
+    }
+    // Appends the value of a field, whose text is `s`.
+    auto write = [&] (const column_target& c, std::string_view s, char*& out) {
+        if (!is_nested(*c.type)) {
+            return convert(c, s, out);
+        }
+        const auto& value = _nested[c.field];
+        std::memcpy(out, value.data(), value.size());
+        out += value.size();
+        return true;
+    };
+
+    // A value takes at most 16 bytes plus its part of `text`.
+    static thread_local std::vector<char> key;
+    key.resize(text + 18 * (_pk.size() + _ck.size()));
+    char* out = key.data();
+    // Returns why the key can't be written.
+    auto add_key = [&] (const std::vector<column_target>& columns) -> std::optional<sstring> {
+        for (const auto& c : columns) {
+            char* size_at = out;
+            out += 2;
+            const auto s = text_of(c.field);
+            if (!s) {
+                return seastar::format("no value for key column {}", c.def->name_as_text());
+            }
+            if (!write(c, *s, out)) {
+                return seastar::format("not a valid {} for key column {}", c.type->cql3_type_name(), c.def->name_as_text());
+            }
+            const size_t n = out - size_at - 2;
+            if (n > std::numeric_limits<uint16_t>::max()) {
+                return seastar::format("key column {} is longer than 64 KiB", c.def->name_as_text());
+            }
+            write_be_int(size_at, uint16_t(n));
+        }
+        return std::nullopt;
+    };
+
+    if (auto why = add_key(_pk)) {
+        reject(std::move(*why));
+        return;
+    }
+    const size_t pk_size = out - key.data();
+    const bytes_view pk(reinterpret_cast<const int8_t*>(key.data()), pk_size);
+    uint64_t token;
+    if (_pk.size() == 1) {
+        if (pk_size == 2) {
+            reject(seastar::format("empty partition key {}", _pk[0].def->name_as_text()));
+            return;
+        }
+        // A single component is hashed without its length.
+        std::array<uint64_t, 2> hash;
+        utils::murmur_hash::hash3_x64_128(pk.substr(2), 0, hash);
+        token = dht::token(int64_t(hash[0])).unbias();
+    } else {
+        token = dht::get_token(*_schema, partition_key_view::from_bytes(pk)).unbias();
+    }
+    const char* const ck = out;
+    if (auto why = add_key(_ck)) {
+        reject(std::move(*why));
+        return;
+    }
+    const size_t ck_size = out - ck;
+    if (pk_size > std::numeric_limits<uint16_t>::max() || ck_size > std::numeric_limits<uint16_t>::max()) {
+        reject("the key is longer than 64 KiB");
+        return;
+    }
+
+    const auto& target = _tablets[tablet_of(token)];
+    const unsigned dest = target.dest;
+    const size_t bound = align_up(sizeof(row_header) + pk_size + ck_size + text + 20 * _regular.size(), size_t(8));
+    if (bound + chunk_header > chunk_size) {
+        reject(seastar::format("it may take {} bytes, more than {}", bound, chunk_size - chunk_header));
+        return;
+    }
+    char* const row = reserve(dest, bound);
+    char* p = row + sizeof(row_header);
+    std::memcpy(p, key.data(), pk_size + ck_size);
+    p += pk_size + ck_size;
+    for (const auto& c : _regular) {
+        char* const size_at = p;
+        p += 4;
+        int32_t n = no_cell;
+        if (c.field >= 0) {
+            if (const auto s = text_of(c.field)) {
+                if (!write(c, *s, p)) {
+                    reject(seastar::format("not a valid {} for column {}", c.type->cql3_type_name(), c.def->name_as_text()));
+                    return;
+                }
+                n = p - size_at - 4;
+            } else if (_plan.delete_nulls) {
+                n = deleted_cell;
+            }
+        }
+        write_unaligned<int32_t>(size_at, n);
+    }
+    const size_t size = align_up(size_t(p - row), size_t(8));
+    *reinterpret_cast<row_header*>(row) = row_header{
+        .size = uint32_t(size),
+        .pk_size = uint16_t(pk_size),
+        .ck_size = uint16_t(ck_size),
+        .token = token,
+        .ck_prefix = _ck.empty() ? 0 : order_prefix(_ck[0], ck + 2, net::ntoh(read_unaligned<uint16_t>(ck))),
+    };
+    if (!target.loaded) {
+        set_chunk_used(_open[dest], chunk_used(_open[dest]) + size);
+    }
+    ++_stats.rows;
+}
+
+// Returns where the next row for the destination goes, with room for n bytes. They must fit in a chunk.
+char* ingest_job::reserve(unsigned d, size_t n) {
+    auto& c = _open[d];
+    if (c.size() && chunk_used(c) + n > c.size()) {
+        _outbox.emplace_back(d, std::move(c));
+        c = {};
+    }
+    if (!c.size()) {
+        c = chunk::aligned(disk_alignment, chunk_size);
+        set_chunk_used(c, chunk_header);
+    }
+    return c.get_write() + chunk_used(c);
+}
+
+future<> ingest_job::flush_outbox() {
+    while (!_outbox.empty()) {
+        if (_send_error) {
+            std::rethrow_exception(_send_error);
+        }
+        auto [d, c] = std::move(_outbox.back());
+        _outbox.pop_back();
+        auto units = co_await get_units(_send_slots, 1);
+        // Waited for in parse().
+        (void)with_gate(_sends, [this, d, c = std::move(c), units = std::move(units)] () mutable {
+            return send(d, std::move(c)).handle_exception([this] (std::exception_ptr e) {
+                _send_error = e;
+            }).finally([units = std::move(units)] {});
+        });
+    }
+}
+
+future<> ingest_job::send(unsigned d, chunk c) {
+    const size_t used = chunk_used(c);
+    const auto [host, shard] = _destinations[d];
+    if (host == _me.host) {
+        co_await container().invoke_on(shard, [data = c.get(), used] (ingest_job& j) {
+            return j.receive(data, used);
+        });
+    } else {
+        try {
+            co_await ser::ingest_rpc_verbs::send_ingest_rows(&_ms, host, _as, _plan.session, shard, c.share(0, used));
+        } catch (const rpc::remote_verb_error& e) {
+            // If it is not an interruption, the node also tells the leader, in ingest_build.
+            throw load_interrupted(seastar::format("node {} takes no more rows: {}", host, e.what()));
+        }
+    }
 }
 
 // Builder side
@@ -663,6 +1125,7 @@ void ingest_job::abort(std::exception_ptr ex) noexcept {
     }
     _abort = ex;
     _as.request_abort_ex(ex);
+    fail_splits(ex);
     _evict.broadcast();
 }
 
@@ -670,6 +1133,9 @@ future<> ingest_job::stop() {
     co_await _calls.close();
     _running.erase(_session);
     _session_closed = {};
+    if (_file) {
+        co_await _file.close();
+    }
     if (_spill) {
         co_await _spill.close();
     }

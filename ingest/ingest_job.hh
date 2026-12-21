@@ -8,17 +8,22 @@
 
 #pragma once
 
+#include <deque>
 #include <optional>
+#include <span>
 #include <unordered_map>
 #include <vector>
 
 #include <seastar/core/abort_source.hh>
 #include <seastar/core/condition-variable.hh>
+#include <seastar/core/file.hh>
 #include <seastar/core/gate.hh>
 #include <seastar/core/semaphore.hh>
 #include <seastar/core/shared_future.hh>
 #include <seastar/core/sharded.hh>
 
+#include "ingest/convert.hh"
+#include "ingest/csv_scanner.hh"
 #include "ingest/load.hh"
 #include "ingest/memory_budget.hh"
 #include "ingest/messages.hh"
@@ -28,6 +33,10 @@
 #include "service/topology_guard.hh"
 #include "sstables/hyperloglog.hh"
 #include "utils/phased_barrier.hh"
+
+namespace cql3 {
+class query_processor;
+}
 
 namespace netw {
 class messaging_service;
@@ -47,6 +56,8 @@ namespace ingest {
 /// arrived, or until they take too much of it, writes them in order, and copies the
 /// sstable to the other replicas.
 class ingest_job : public peering_sharded_service<ingest_job> {
+    using field_span = std::span<const std::pair<uint32_t, uint32_t>>;
+
     struct tablet_target {
         // The replica that builds the sstable, and those that get a copy.
         locator::tablet_replica builder;
@@ -100,6 +111,7 @@ class ingest_job : public peering_sharded_service<ingest_job> {
 
     sharded<replica::database>& _db;
     netw::messaging_service& _ms;
+    cql3::query_processor& _qp;
     const scheduling_group _sg;
     const ingest_plan _plan;
     const ::service::session_id _session;
@@ -131,6 +143,38 @@ class ingest_job : public peering_sharded_service<ingest_job> {
     semaphore_units<> _reserved;
     size_t _reserved_bytes = 0;
 
+    // Which shard reads what. Only on shard 0 of the leader.
+    uint64_t _next_split = 0;
+    // Whether each split of the file starts inside quotes.
+    std::deque<shared_promise<bool>> _split_states;
+    load_progress* _progress = nullptr;
+
+    // Parser side, only on the leader.
+    file _file;
+    csv_scanner _scanner;
+    std::vector<column_target> _pk;
+    std::vector<column_target> _ck;
+    std::vector<column_target> _regular;
+    unsigned _parse_fibers = 0;
+    // Where the row that is parsed starts in the file.
+    uint64_t _row_position = 0;
+    struct rejected_row {
+        int64_t position;
+        sstring reason;
+    };
+    // Not recorded yet.
+    std::vector<rejected_row> _rejects;
+    uint64_t _reported_rows = 0;
+    uint64_t _reported_rejected = 0;
+    // The values of nested types in the row that is parsed, by field.
+    std::vector<bytes> _nested;
+    // The rows that are not sent yet, by destination.
+    std::vector<chunk> _open;
+    std::vector<std::pair<unsigned, chunk>> _outbox;
+    semaphore _send_slots{0};
+    gate _sends;
+    std::exception_ptr _send_error;
+
     // Builder side.
     std::unordered_map<unsigned, bucket> _buckets;
     // In the chunks of the buckets.
@@ -152,6 +196,7 @@ class ingest_job : public peering_sharded_service<ingest_job> {
 
     static thread_local std::unordered_map<::service::session_id, ingest_job*> _running;
 
+    uint64_t splits() const;
     void check_abort() const;
     unsigned tablet_of(uint64_t token) const;
     unsigned bucket_of(uint64_t token) const;
@@ -159,6 +204,21 @@ class ingest_job : public peering_sharded_service<ingest_job> {
     size_t high_mark() const noexcept;
     future<charge> take(size_t n);
     std::optional<charge> try_take(size_t n);
+
+    void prepare_to_parse();
+    future<std::optional<uint64_t>> claim_split(bool finished);
+    future<bool> resolve_state(uint64_t split, bool odd_quotes);
+    void fail_splits(std::exception_ptr ex);
+    future<> split_fiber();
+    future<> read_range(char* to, uint64_t pos, size_t len);
+    future<> parse_split(uint64_t split, char* buf);
+    void add_csv_row(const char* data, field_span fields);
+    // Skips the row at _row_position, or fails the load if there are too many.
+    void reject(sstring reason);
+    future<> flush_rejects();
+    char* reserve(unsigned d, size_t n);
+    future<> flush_outbox();
+    future<> send(unsigned d, chunk c);
 
     future<> receive(const char* data, size_t used);
     future<> evictor();
@@ -170,7 +230,7 @@ class ingest_job : public peering_sharded_service<ingest_job> {
     void build_sstable(std::vector<unsigned> buckets);
 
 public:
-    ingest_job(sharded<replica::database>& db, sharded<netw::messaging_service>& ms, scheduling_group sg, ingest_plan plan);
+    ingest_job(sharded<replica::database>& db, sharded<netw::messaging_service>& ms, cql3::query_processor& qp, scheduling_group sg, ingest_plan plan);
     ~ingest_job();
 
     /// The job of a running load on this shard. Throws if there is none.
@@ -178,6 +238,10 @@ public:
 
     /// To be called on all shards, before anything else.
     future<> prepare();
+    /// Reads the file and sends its rows. Only on the leader, on all shards.
+    future<> parse();
+    /// To be called on shard 0 of the leader, before parse().
+    void report_to(load_progress& progress);
     /// Rows from another node.
     future<> receive_from_peer(const temporary_buffer<char>& rows);
     /// Writes the rows. Resolves after finish_input(), when all sstables are in the table,
