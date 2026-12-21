@@ -371,6 +371,7 @@ target_sources(scylla-main
     ingest/convert.cc
     ingest/ingest_job.cc
     ingest/rows.cc
+    ingest/worker.cc
     sstables_loader.cc
     sstables_loader_helpers.cc
     table_helper.cc
