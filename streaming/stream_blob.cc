@@ -823,6 +823,74 @@ tablet_stream_files(netw::messaging_service& ms, std::list<stream_blob_info> sou
 }
 
 
+// Adds the files of an sstable to those to send. Object-storage sstables are cloned here.
+template <typename Generator>
+static future<> add_stream_sources(netw::messaging_service& ms, Generator& sst_gen, const sstables::sstable_files_snapshot& sst_snapshot, const reader_permit& reader,
+        const std::vector<node_and_shard>& targets, file_stream_id ops_id, table_id table, service::frozen_topology_guard topo_guard, std::list<stream_blob_info>& files) {
+    auto& sst = sst_snapshot.sst;
+    // stable state (across files) is a must for load to work on destination
+    auto sst_state = sst->state();
+    auto sst_id = sst->sstable_identifier();
+    if (!sst_id) {
+        on_internal_error(blogger, format("sstable {} has no identifier", sst->get_filename()));
+    }
+
+    if (sst->get_storage().is_object_storage()) {
+        // Clone path for object-storage SSTables: send CLONE_SSTABLE RPC
+        // to each target.  The destination may add a reference to the sstable
+        // when the SSTABLE_REFERENCE_SHARING feature is enabled, or
+        // perform server-side S3/GCS CopyObject, and finally it loads the clone.
+        //
+        // Rolling-upgrade safety: object-storage keyspaces can only be
+        // created when the KEYSPACE_STORAGE_OPTIONS cluster feature is
+        // active, which requires all nodes to run the version that also
+        // introduces the CLONE_SSTABLE verb.  Therefore, every node that
+        // can own a tablet for an object-storage table necessarily
+        // supports this RPC.
+        for (auto& target : targets) {
+            streaming::clone_sstable_request clone_req;
+            clone_req.ops_id = ops_id;
+            clone_req.table = table;
+            clone_req.sstable_meta.id = *sst->sstable_identifier();
+            clone_req.sstable_meta.generation = sst->generation().as_uuid();
+            clone_req.sstable_meta.version = static_cast<int32_t>(sst->get_version());
+            clone_req.sstable_meta.format = static_cast<int32_t>(sst->get_format());
+            clone_req.sstable_meta.state = sst_state;
+            clone_req.dst_shard_id = target.shard;
+            clone_req.topo_guard = topo_guard;
+
+            // FIXME: to pin the sstable while being cloned, create a temporary reference on behalf
+            // of the target node that would be removed by it once it creates its own reference,
+            // or be removed by this node on rpc failure.
+
+            co_await ser::streaming_rpc_verbs::send_clone_sstable(&ms, target.node, clone_req);
+        }
+    } else {
+        // Byte-streaming path for local-filesystem SSTables.
+        auto sources = co_await create_stream_sources(sst_snapshot, reader);
+        auto newgen = fmt::to_string(sst_gen());
+
+        for (auto&& s : sources) {
+            auto oldname = s->component_basename();
+            auto newname = get_sstable_name_with_generation(ops_id, oldname, newgen);
+
+            blogger.debug("fstream[{}] Get name oldname={}, newname={}", ops_id, oldname, newname);
+
+            auto& info = files.emplace_back();
+            info.fops = file_ops::stream_sstables;
+            info.sstable_meta = stream_sstable_meta{*sst_id, sst->generation().as_uuid(), static_cast<int32_t>(sst->get_version()), static_cast<int32_t>(sst->get_format()), sst_state};
+            info.filename = std::move(newname);
+            info.source = [s = std::move(s)](const file_input_stream_options& options) {
+                return s->input(options);
+            };
+        }
+        // ensure we mark the end of each component sequence.
+        if (!files.empty()) {
+            files.back().fops = file_ops::load_sstables;
+        }
+    }
+}
+
 future<stream_files_response> tablet_stream_files_handler(replica::database& db, db::view::view_building_worker& vbw, netw::messaging_service& ms, streaming::stream_files_request req) {
     stream_files_response resp;
     auto& table = db.find_column_family(req.table);
@@ -863,68 +931,7 @@ future<stream_files_response> tablet_stream_files_handler(replica::database& db,
         auto& sst_gen = table.get_sstable_generation_generator();
 
         for (auto& sst_snapshot : sstables) {
-            auto& sst = sst_snapshot.sst;
-            // stable state (across files) is a must for load to work on destination
-            auto sst_state = sst->state();
-            auto sst_id = sst->sstable_identifier();
-            if (!sst_id) {
-                on_internal_error(blogger, format("sstable {} has no identifier", sst->get_filename()));
-            }
-
-            if (sst->get_storage().is_object_storage()) {
-                // Clone path for object-storage SSTables: send CLONE_SSTABLE RPC
-                // to each target.  The destination may add a reference to the sstable
-                // when the SSTABLE_REFERENCE_SHARING feature is enabled, or
-                // perform server-side S3/GCS CopyObject, and finally it loads the clone.
-                //
-                // Rolling-upgrade safety: object-storage keyspaces can only be
-                // created when the KEYSPACE_STORAGE_OPTIONS cluster feature is
-                // active, which requires all nodes to run the version that also
-                // introduces the CLONE_SSTABLE verb.  Therefore, every node that
-                // can own a tablet for an object-storage table necessarily
-                // supports this RPC.
-                for (auto& target : req.targets) {
-                    streaming::clone_sstable_request clone_req;
-                    clone_req.ops_id = req.ops_id;
-                    clone_req.table = req.table;
-                    clone_req.sstable_meta.id = *sst->sstable_identifier();
-                    clone_req.sstable_meta.generation = sst->generation().as_uuid();
-                    clone_req.sstable_meta.version = static_cast<int32_t>(sst->get_version());
-                    clone_req.sstable_meta.format = static_cast<int32_t>(sst->get_format());
-                    clone_req.sstable_meta.state = sst_state;
-                    clone_req.dst_shard_id = target.shard;
-                    clone_req.topo_guard = req.topo_guard;
-
-                    // FIXME: to pin the sstable while being cloned, create a temporary reference on behalf
-                    // of the target node that would be removed by it once it creates its own reference,
-                    // or be removed by this node on rpc failure.
-
-                    co_await ser::streaming_rpc_verbs::send_clone_sstable(&ms, target.node, clone_req);
-                }
-            } else {
-                // Byte-streaming path for local-filesystem SSTables.
-                auto sources = co_await create_stream_sources(sst_snapshot, reader);
-                auto newgen = fmt::to_string(sst_gen());
-
-                for (auto&& s : sources) {
-                    auto oldname = s->component_basename();
-                    auto newname = get_sstable_name_with_generation(req.ops_id, oldname, newgen);
-
-                    blogger.debug("fstream[{}] Get name oldname={}, newname={}", req.ops_id, oldname, newname);
-
-                    auto& info = files.emplace_back();
-                    info.fops = file_ops::stream_sstables;
-                    info.sstable_meta = stream_sstable_meta{*sst_id, sst->generation().as_uuid(), static_cast<int32_t>(sst->get_version()), static_cast<int32_t>(sst->get_format()), sst_state};
-                    info.filename = std::move(newname);
-                    info.source = [s = std::move(s)](const file_input_stream_options& options) {
-                        return s->input(options);
-                    };
-                }
-                // ensure we mark the end of each component sequence.
-                if (!files.empty()) {
-                    files.back().fops = file_ops::load_sstables;
-                }
-            }
+            co_await add_stream_sources(ms, sst_gen, sst_snapshot, reader, req.targets, req.ops_id, req.table, req.topo_guard, files);
         }
         sstable_nr = sstables.size();
         // Release reference to sstables to be streamed here. Since one sstable is streamed at a time,
