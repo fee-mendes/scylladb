@@ -891,6 +891,15 @@ static future<> add_stream_sources(netw::messaging_service& ms, Generator& sst_g
     }
 }
 
+future<size_t> stream_sstable(netw::messaging_service& ms, replica::table& table, sstables::sstable_files_snapshot sst, std::vector<node_and_shard> targets,
+        file_stream_id ops_id, service::frozen_topology_guard topo_guard) {
+    auto reader = table.streaming_read_concurrency_semaphore().make_tracking_only_permit(table.schema(), "stream_sstable", db::no_timeout, {});
+    auto files = std::list<stream_blob_info>();
+    co_await add_stream_sources(ms, table.get_sstable_generation_generator(), sst, reader, targets, ops_id, table.schema()->id(), topo_guard, files);
+    sst = {};
+    co_return co_await tablet_stream_files(ms, std::move(files), std::move(targets), table.schema()->id(), ops_id, topo_guard, stream_reason::unspecified);
+}
+
 future<stream_files_response> tablet_stream_files_handler(replica::database& db, db::view::view_building_worker& vbw, netw::messaging_service& ms, streaming::stream_files_request req) {
     stream_files_response resp;
     auto& table = db.find_column_family(req.table);
