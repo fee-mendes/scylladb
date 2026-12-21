@@ -286,6 +286,8 @@ replica_set_view serving_replicas(const locator::tablet_info& tinfo, const locat
         case restore_repair:
             // FIXME: nothing refuses to schedule a restore of a strongly consistent
             // tablet yet.
+        case ingest:
+            // Files are not loaded into strongly consistent tables.
             break;
     }
     on_internal_error(logger, format("serving_replicas: unexpected transition stage {} "

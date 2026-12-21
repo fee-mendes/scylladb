@@ -1126,6 +1126,7 @@ private:
                 return true;
             case tablet_transition_stage::repair:
                 return true;
+            case tablet_transition_stage::ingest:
             case tablet_transition_stage::restore:
                 return true;
             case tablet_transition_stage::restore_repair:
